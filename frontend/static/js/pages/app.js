@@ -910,9 +910,11 @@ function renderFeaturedFilm(week) {
 
 
 let firstVotePoll = null;
+let firstVotePollGeneration = 0;
 function renderFirstVoteGate(week) {
   document.getElementById("firstVoteGate")?.remove();
   clearTimeout(firstVotePoll);
+  const generation = ++firstVotePollGeneration;
   const gate = week.first_vote_gate;
   if (!gate) return;
   const notice = document.createElement("aside");
@@ -926,12 +928,25 @@ function renderFirstVoteGate(week) {
   });
   const section = el("films")?.closest("section");
   section?.before(notice);
-  firstVotePoll = setTimeout(async () => {
+  async function checkFirstVote() {
+    if (generation !== firstVotePollGeneration || _chatWeekId !== week.id) return;
+    if (document.hidden) {
+      firstVotePoll = setTimeout(checkFirstVote, 60000);
+      return;
+    }
     try {
       const updated = await apiGet(`/weeks/${week.id}`);
-      if (_chatWeekId === week.id) render(updated);
-    } catch { if (_chatWeekId === week.id) renderFirstVoteGate(week); }
-  }, 5000);
+      if (generation !== firstVotePollGeneration || _chatWeekId !== week.id) return;
+      if (!updated.first_vote_gate) {
+        render(updated);
+        return;
+      }
+    } catch { /* Retry later without rebuilding the page. */ }
+    if (generation === firstVotePollGeneration && _chatWeekId === week.id) {
+      firstVotePoll = setTimeout(checkFirstVote, 60000);
+    }
+  }
+  firstVotePoll = setTimeout(checkFirstVote, 60000);
 }
 
 function render(week) {
