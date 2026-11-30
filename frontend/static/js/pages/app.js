@@ -703,13 +703,15 @@ function filmCard(week, f, alreadyVoted) {
   div.className = "film-card fade-in" + (isMyVote ? " is-my-vote" : "");
 
   const votingEnabled = week.voting_open;
-  const canVote = votingEnabled && !alreadyVoted;
+  const gateBlocked = week.first_vote_gate && Number(_currentUser?.id) !== week.first_vote_gate.user_id;
+  const canVote = votingEnabled && !alreadyVoted && !gateBlocked;
   const isWinner = (!week.is_open || week.phase === "voting_closed") && week.winner_film_id && String(week.winner_film_id) === String(f.id);
 
   div.classList.toggle("is-winner", Boolean(isWinner));
   const votingClosed = !week.is_open || week.phase === "voting_closed";
   const btnLabel = isMyVote ? "✓ O teu voto" : alreadyVoted ? "Voto registado"
     : (!week.is_open || week.phase === "voting_closed") ? "Encerrado"
+    : gateBlocked ? "A aguardar o voto do Diogo"
     : !week.is_ready ? "Em breve"
     : "Votar";
 
@@ -907,8 +909,34 @@ function renderFeaturedFilm(week) {
 }
 
 
+let firstVotePoll = null;
+function renderFirstVoteGate(week) {
+  document.getElementById("firstVoteGate")?.remove();
+  clearTimeout(firstVotePoll);
+  const gate = week.first_vote_gate;
+  if (!gate) return;
+  const notice = document.createElement("aside");
+  notice.id = "firstVoteGate";
+  notice.className = "first-vote-gate";
+  notice.setAttribute("aria-label", "Abertura especial da votação");
+  notice.innerHTML = `${gate.avatar_url ? `<img class="first-vote-gate__photo" src="${escapeHtml(gate.avatar_url)}" alt="Diogo" />` : ""}<div>
+    <h2>Devido a atividades de anti-jogo fortíssimo, a votação só poderá ser iniciada após o voto do Diogo.</h2></div>`;
+  notice.querySelector("img")?.addEventListener("error", event => {
+    event.target.remove();
+  });
+  const section = el("films")?.closest("section");
+  section?.before(notice);
+  firstVotePoll = setTimeout(async () => {
+    try {
+      const updated = await apiGet(`/weeks/${week.id}`);
+      if (_chatWeekId === week.id) render(updated);
+    } catch { if (_chatWeekId === week.id) renderFirstVoteGate(week); }
+  }, 5000);
+}
+
 function render(week) {
   _chatWeekId = week.id;
+  renderFirstVoteGate(week);
   const previewTitle = new URLSearchParams(window.location.search).get("previewTitle");
   const displayTitle = previewTitle || week.title;
   el("weekTitle").textContent = displayTitle;

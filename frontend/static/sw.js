@@ -1,4 +1,4 @@
-const CACHE = "clubedecinema-v39";
+const CACHE = "clubedecinema-v41";
 const STATIC = [
   "/",
   "/watch",

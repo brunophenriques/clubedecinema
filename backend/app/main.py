@@ -391,6 +391,23 @@ def pick_best_tmdb_match(submitted_title: str, submitted_year: int | None = None
 # Payload
 # ----------------------
 
+def first_vote_gate(db: Session, week: models.Week):
+    """One-off opening vote for edition 53; deadlines and normal vote rules still apply."""
+    if week.id != 53 or phase(week) != "voting":
+        return None
+    if db.query(models.Vote.id).filter(
+        models.Vote.week_id == 53, models.Vote.voter_key == "2"
+    ).first():
+        return None
+    from pathlib import Path
+    user = db.get(models.User, 2)
+    return {
+        "user_id": 2,
+        "username": user.username if user else "Diogoat",
+        "avatar_url": "/static/images/diogo-week-53.png" if (Path(__file__).resolve().parents[2] / "frontend/static/images/diogo-week-53.png").is_file() else None,
+    }
+
+
 def week_payload(db: Session, week: models.Week, include_submitter: bool = False):
     state = phase(week)
     # ── FIX: single GROUP BY query instead of loading all votes into memory
@@ -435,6 +452,7 @@ def week_payload(db: Session, week: models.Week, include_submitter: bool = False
         "voting_deadline": week.voting_deadline,
         "submissions_open": state == "submissions",
         "voting_open": state == "voting",
+        "first_vote_gate": first_vote_gate(db, week),
         "server_time": int(time.time()),
         "theme": week.theme,
     }
@@ -813,6 +831,8 @@ def vote(
     if not week:
         raise HTTPException(status_code=404, detail="Week not found")
     require_voting(week)
+    if first_vote_gate(db, week) and user.id != 2:
+        raise HTTPException(403, "Devido a atividades de anti-jogo fortíssimo, a votação só poderá ser iniciada após o voto do Diogo.")
 
     film = db.query(models.Film).filter(
         models.Film.id == int(film_id),

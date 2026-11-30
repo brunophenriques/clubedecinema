@@ -161,6 +161,48 @@ class FrontendTests(unittest.TestCase):
         self.voter_auth = {"Authorization": "Bearer voter-token"}
         return ids[0], ids[1]
 
+    def test_week_53_requires_diogoat_first_vote(self):
+        from app import main
+        main._rate_buckets.clear()
+        with self.db.SessionLocal() as session:
+            opener = self.models.User(id=2, username="diogoat", password_hash="unused", avatar_url="https://example.test/face.jpg")
+            other = self.models.User(id=3, username="other", password_hash="unused")
+            session.add_all([opener, other])
+            session.flush()
+            for user in [opener, other]:
+                session.add(self.models.Session(user_id=user.id, token=f"gate-{user.id}", created_at=1, expires_at=2147483647))
+            week = self.models.Week(id=53, title="Special edition", is_open=True, is_ready=True)
+            session.add(week)
+            session.flush()
+            film = self.models.Film(week_id=53, title="Candidate", submitter_key="99")
+            session.add(film)
+            session.commit()
+            film_id = film.id
+        try:
+            route = "/weeks/53/vote"
+            body = {"film_id": film_id}
+            headers = lambda uid: {"Authorization": f"Bearer gate-{uid}"}
+            payload = self.client.get("/weeks/53").json()
+            self.assertEqual(payload["first_vote_gate"]["user_id"], 2)
+            self.assertNotEqual(payload["first_vote_gate"]["avatar_url"], "https://example.test/face.jpg")
+            self.assertEqual(self.client.post(route, headers=headers(3), json=body).status_code, 403)
+            response = self.client.post(route, headers=headers(2), json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertIsNone(response.json()["first_vote_gate"])
+            self.assertEqual(self.client.post(route, headers=headers(3), json=body).status_code, 200)
+            with self.db.SessionLocal() as session:
+                week = session.get(self.models.Week, 53)
+                week.id = 54
+                self.assertIsNone(main.first_vote_gate(session, week))
+        finally:
+            with self.db.SessionLocal() as session:
+                session.query(self.models.Vote).filter_by(week_id=53).delete()
+                session.query(self.models.Film).filter_by(week_id=53).delete()
+                session.query(self.models.Week).filter_by(id=53).delete()
+                session.query(self.models.Session).filter(self.models.Session.user_id.in_([2, 3])).delete(synchronize_session=False)
+                session.query(self.models.User).filter(self.models.User.id.in_([2, 3])).delete(synchronize_session=False)
+                session.commit()
+
     def test_vote_without_submission_and_existing_restrictions(self):
         week, film = self.voting_fixture()
         route = f"/weeks/{week}/vote"
