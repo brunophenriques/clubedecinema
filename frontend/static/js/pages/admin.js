@@ -174,10 +174,34 @@ async function loadAccounts() {
           <div class="admin-meta">${user.letterboxd_username ? `Letterboxd: @${escapeHtml(user.letterboxd_username)}` : "Sem Letterboxd ligado"}</div>
           ${ban.reason ? `<div class="admin-meta">Motivo: ${escapeHtml(ban.reason)}</div>` : ""}
           ${films ? `<div class="admin-meta">Filmes: ${films}</div>` : ""}</div>
-        <div class="admin-right">${ban.is_banned
+        <div class="admin-right"><button class="btn" data-reset-password="${user.id}">Repor palavra-passe</button>${ban.is_banned
           ? `<button class="btn" data-unban-user="${user.id}">Desbanir</button>`
           : `<button class="btn" data-ban-user="${user.id}">Banir</button>`}</div></div>`;
     }).join("") || `<div class="muted small">Sem contas.</div>`;
+    box.querySelectorAll("[data-reset-password]").forEach(btn => btn.addEventListener("click", async () => {
+      const user = users.find(u => u.id === Number(btn.dataset.resetPassword));
+      const dialog = document.createElement("dialog");
+      dialog.className = "card";
+      dialog.innerHTML = `<form style="display:grid;gap:14px;max-width:380px">
+        <h2>Repor palavra-passe</h2><p></p>
+        <label>Palavra-passe temporária<input class="input" type="password" autocomplete="new-password" minlength="8" required></label>
+        <p>As sessões atuais serão terminadas. O membro terá de escolher uma nova palavra-passe ao entrar. Envia-lhe a temporária por mensagem privada.</p>
+        <p role="alert"></p><button class="btn primary" type="submit">Aplicar reposição</button>
+        <button class="btn" type="button">Cancelar</button></form>`;
+      dialog.querySelector("p").textContent = `Membro: @${user.username} (ID ${user.id})`;
+      dialog.querySelector('[type="button"]').onclick = () => dialog.remove();
+      dialog.addEventListener("cancel", () => dialog.remove());
+      dialog.querySelector("form").onsubmit = async event => {
+        event.preventDefault();
+        const submit = dialog.querySelector('[type="submit"]'); submit.disabled = true;
+        try {
+          await apiPost(`/admin/users/${user.id}/reset-password`, {temporary_password: dialog.querySelector("input").value}, {auth: true});
+          dialog.remove(); toast("Palavra-passe temporária definida. Envia-a ao membro por mensagem privada.", "success", 6000);
+        } catch (error) { dialog.querySelector('[role="alert"]').textContent = error.message; }
+        finally { submit.disabled = false; }
+      };
+      document.body.appendChild(dialog); dialog.showModal(); dialog.querySelector("input").focus();
+    }));
     box.querySelectorAll("[data-ban-user]").forEach(btn => btn.addEventListener("click", async () => {
       const user = users.find(u => u.id === Number(btn.dataset.banUser));
       const payload = await showBanModal(user); if (!payload) return;

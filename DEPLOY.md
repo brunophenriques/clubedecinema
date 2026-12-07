@@ -53,6 +53,15 @@ Antes de migracoes grandes, faz backup da base de dados.
 
 ## Start command
 
+A reposição de palavras-passe requer a migração `j0d1e2f3a4b5`, que acrescenta
+`users.must_change_password` com valor inicial `false`. Aplicar `alembic upgrade head`
+antes de iniciar o backend atualizado. As contas existentes conservam as suas
+palavras-passe e sessões; só uma reposição administrativa altera a conta escolhida.
+No painel de contas, «Repor palavra-passe» permite definir uma temporária com pelo
+menos 8 caracteres. Enviá-la ao membro por mensagem privada. A reposição termina
+as sessões dessa conta e exige escolher uma palavra-passe diferente ao entrar.
+Uma reversão de código pode conservar a nova coluna; não é necessário removê-la.
+
 Exemplo simples:
 
 ```bash

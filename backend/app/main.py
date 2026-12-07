@@ -204,7 +204,7 @@ def create_session(db: Session, user: models.User) -> str:
     return token
 
 
-def get_current_user(db: Session, authorization: str | None) -> models.User:
+def get_current_user(db: Session, authorization: str | None, allow_password_change: bool = False) -> models.User:
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
 
@@ -230,6 +230,8 @@ def get_current_user(db: Session, authorization: str | None) -> models.User:
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
 
+    if user.must_change_password and not allow_password_change:
+        raise HTTPException(status_code=403, detail="Altera a palavra-passe temporária antes de continuar.")
     return user
 
 
@@ -503,7 +505,8 @@ def register(body: dict = Body(...), db: Session = Depends(get_db)):
     db.refresh(u)
 
     token = create_session(db, u)
-    return {"user": {"id": u.id, "username": u.username}, "token": token}
+    return {"user": {"id": u.id, "username": u.username}, "token": token,
+            "password_change_required": bool(u.must_change_password)}
 
 
 @app.patch("/auth/username")
@@ -543,7 +546,43 @@ def login(body: dict = Body(...), db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="invalid credentials")
 
     token = create_session(db, u)
-    return {"user": {"id": u.id, "username": u.username}, "token": token}
+    return {"user": {"id": u.id, "username": u.username}, "token": token,
+            "password_change_required": bool(u.must_change_password)}
+
+
+@app.post("/auth/change-password")
+def change_password(body: dict = Body(...), db: Session = Depends(get_db),
+                    authorization: str | None = Header(None)):
+    user = get_current_user(db, authorization, allow_password_change=True)
+    password = body.get("password")
+    if not isinstance(password, str) or len(password) < 8:
+        raise HTTPException(400, "A nova palavra-passe deve ter pelo menos 8 caracteres.")
+    if verify_password(password, user.password_hash):
+        raise HTTPException(400, "Escolhe uma palavra-passe diferente da temporária.")
+    user.password_hash = hash_password(password)
+    user.must_change_password = False
+    db.query(models.Session).filter(models.Session.user_id == user.id).delete(synchronize_session=False)
+    token = create_session(db, user)
+    return {"token": token, "user": {"id": user.id, "username": user.username}}
+
+
+@app.post("/admin/users/{user_id}/reset-password")
+def admin_reset_password(user_id: int, body: dict = Body(...), db: Session = Depends(get_db),
+                         authorization: str | None = Header(None)):
+    admin = require_admin_user(db, authorization)
+    if admin.id == user_id:
+        raise HTTPException(400, "Não podes aplicar uma reposição administrativa à tua própria conta.")
+    user = db.get(models.User, user_id)
+    if not user:
+        raise HTTPException(404, "Membro não encontrado.")
+    password = body.get("temporary_password")
+    if not isinstance(password, str) or len(password) < 8:
+        raise HTTPException(400, "A palavra-passe temporária deve ter pelo menos 8 caracteres.")
+    user.password_hash = hash_password(password)
+    user.must_change_password = True
+    db.query(models.Session).filter(models.Session.user_id == user.id).delete(synchronize_session=False)
+    db.commit()
+    return {"ok": True}
 
 
 @app.get("/auth/me")

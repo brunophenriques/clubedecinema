@@ -18,6 +18,7 @@ class User(Base):
 
     username = Column(String, unique=True, index=True, nullable=False)
     password_hash = Column(String, nullable=False)
+    must_change_password = Column(Boolean, default=False, server_default="false", nullable=False)
 
     # Admin flag
     is_admin = Column(Boolean, default=False, nullable=False)

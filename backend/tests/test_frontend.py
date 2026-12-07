@@ -55,6 +55,49 @@ class FrontendTests(unittest.TestCase):
             self.assertNotIn("database_url", response.text)
             self.assertNotIn("token_prefix", response.text)
 
+    def test_temporary_password_requires_change_and_revokes_sessions(self):
+        from app.main import hash_password
+        def cleanup():
+            with self.db.SessionLocal() as session:
+                session.query(self.models.User).filter(self.models.User.username.in_(["reset-admin", "reset-member"])).delete(synchronize_session=False)
+                session.commit()
+        self.addCleanup(cleanup)
+        with self.db.SessionLocal() as session:
+            admin = self.models.User(username="reset-admin", password_hash=hash_password("admin-pass"), is_admin=True)
+            member = self.models.User(username="reset-member", password_hash=hash_password("original-pass"))
+            session.add_all([admin, member])
+            session.commit()
+            member_id = member.id
+
+        def login(username, password):
+            response = self.client.post("/auth/login", json={"username": username, "password": password})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        def headers(token):
+            return {"Authorization": "Bearer " + token}
+
+        admin_token = login("reset-admin", "admin-pass")["token"]
+        old_token = login("reset-member", "original-pass")["token"]
+        endpoint = f"/admin/users/{member_id}/reset-password"
+        payload = {"temporary_password": "temporary-pass"}
+        self.assertEqual(self.client.post(endpoint, json=payload).status_code, 401)
+        self.assertEqual(self.client.post(endpoint, json=payload, headers=headers(old_token)).status_code, 403)
+        self.assertEqual(self.client.post(endpoint, json=payload, headers=headers(admin_token)).status_code, 200)
+        self.assertEqual(self.client.get("/auth/me", headers=headers(old_token)).status_code, 401)
+        self.assertEqual(self.client.post("/auth/login", json={"username": "reset-member", "password": "original-pass"}).status_code, 401)
+        temporary = login("reset-member", "temporary-pass")
+        self.assertTrue(temporary["password_change_required"])
+        temporary_headers = headers(temporary["token"])
+        self.assertEqual(self.client.get("/auth/me", headers=temporary_headers).status_code, 403)
+        for password in ["short", "temporary-pass"]:
+            self.assertEqual(self.client.post("/auth/change-password", headers=temporary_headers, json={"password": password}).status_code, 400)
+        changed = self.client.post("/auth/change-password", headers=temporary_headers, json={"password": "private-new-pass"})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertEqual(self.client.get("/auth/me", headers=temporary_headers).status_code, 401)
+        self.assertEqual(self.client.get("/auth/me", headers=headers(changed.json()["token"])).status_code, 200)
+        self.assertFalse(login("reset-member", "private-new-pass")["password_change_required"])
+
     def test_week_themes_and_independent_preview(self):
         for theme in [None, "portugal", "netflix", "italian", "halloween"]:
             with self.subTest(theme=theme), self.db.SessionLocal() as session:

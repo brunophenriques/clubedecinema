@@ -86,7 +86,8 @@ command.upgrade(config, "head")
 command.upgrade(config, "head")
 with engine.connect() as connection:
     assert connection.execute(text("SELECT username FROM users")).scalars().all() == ["migration_test"]
-    assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "i9c0d1e2f3a4"
+    assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "j0d1e2f3a4b5"
+    assert connection.execute(text("SELECT must_change_password FROM users")).scalar_one() == False
     assert connection.execute(text("SELECT title, featured_backdrop_path, featured_backdrop_x, featured_backdrop_y FROM films")).one() == ("Existing film", None, None, None)
 from app.main import app
 assert app is not None
