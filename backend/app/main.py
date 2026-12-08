@@ -1,7 +1,7 @@
 from fastapi import FastAPI, Depends, HTTPException, Body, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session, joinedload, selectinload, load_only
-from sqlalchemy import func, event, String, cast
+from sqlalchemy import func, event, String, cast, inspect
 import json
 import logging
 import os
@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .db import SessionLocal
 from . import models
+from .avatars import store_avatar
 from .week_schedule import phase, parse_deadlines, require_submissions, require_voting
 from .movie_details import get_details as get_tmdb_details, letterboxd_url
 from .movie_details import get_backdrops, backdrop_url
@@ -70,9 +71,37 @@ def clear_response_cache():
     _response_cache.clear()
 
 
+@event.listens_for(Session, "before_flush")
+def _track_cache_changes(session, flush_context, instances):
+    prefixes = session.info.setdefault("cache_prefixes", set())
+    for obj in session.new | session.dirty | session.deleted:
+        if isinstance(obj, (models.Week, models.Film, models.Vote)):
+            prefixes.update(("weeks:", "leaderboard", "profile:"))
+        elif isinstance(obj, models.Reaction):
+            prefixes.add("profile:")
+        elif isinstance(obj, models.LetterboxdEntry):
+            prefixes.update(("letterboxd:", "profile:"))
+        elif isinstance(obj, models.User):
+            # Authentication/session writes do not evict public caches.
+            if obj in session.new or obj in session.deleted or any(
+                inspect(obj).attrs[name].history.has_changes() for name in
+                ("username", "avatar_url", "letterboxd_avatar_url", "letterboxd_username", "letterboxd_synced_at")
+            ):
+                prefixes.update(("letterboxd:", "leaderboard", "profile:"))
+
+
 @event.listens_for(Session, "after_commit")
 def _clear_cache_after_commit(session):
-    clear_response_cache()
+    prefixes = tuple(session.info.pop("cache_prefixes", ()))
+    if prefixes:
+        for key in list(_response_cache):
+            if key.startswith(prefixes):
+                _response_cache.pop(key, None)
+
+
+@event.listens_for(Session, "after_rollback")
+def _forget_cache_changes(session):
+    session.info.pop("cache_prefixes", None)
 
 
 def approx_payload_size(payload) -> int:
@@ -204,7 +233,7 @@ def create_session(db: Session, user: models.User) -> str:
     return token
 
 
-def get_current_user(db: Session, authorization: str | None, allow_password_change: bool = False) -> models.User:
+def get_current_user(db: Session, authorization: str | None, allow_password_change: bool = False, include_avatars: bool = False) -> models.User:
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
 
@@ -217,18 +246,25 @@ def get_current_user(db: Session, authorization: str | None, allow_password_chan
 
     now = int(time.time())
 
-    sess = db.query(models.Session).filter(models.Session.token == token).first()
-    if not sess:
+    # One join; large avatars and password hashes are deferred until explicitly needed.
+    user_fields = [models.User.id, models.User.username, models.User.is_admin,
+                   models.User.must_change_password, models.User.is_banned,
+                   models.User.ban_reason, models.User.banned_at,
+                   models.User.letterboxd_username, models.User.letterboxd_synced_at]
+    if include_avatars:
+        user_fields.extend((models.User.avatar_url, models.User.letterboxd_avatar_url))
+    result = (db.query(models.Session, models.User)
+        .join(models.User, models.User.id == models.Session.user_id)
+        .options(load_only(models.Session.id, models.Session.expires_at),
+                 load_only(*user_fields))
+        .filter(models.Session.token == token).first())
+    if not result:
         raise HTTPException(status_code=401, detail="Invalid session")
-
+    sess, user = result
     if sess.expires_at <= now:
         db.delete(sess)
         db.commit()
         raise HTTPException(status_code=401, detail="Session expired")
-
-    user = db.query(models.User).filter(models.User.id == sess.user_id).first()
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found")
 
     if user.must_change_password and not allow_password_change:
         raise HTTPException(status_code=403, detail="Altera a palavra-passe temporária antes de continuar.")
@@ -402,7 +438,7 @@ def first_vote_gate(db: Session, week: models.Week):
     ).first():
         return None
     from pathlib import Path
-    user = db.get(models.User, 2)
+    user = db.query(models.User.username).filter(models.User.id == 2).first()
     return {
         "user_id": 2,
         "username": user.username if user else "Diogoat",
@@ -410,10 +446,18 @@ def first_vote_gate(db: Session, week: models.Week):
     }
 
 
-def week_payload(db: Session, week: models.Week, include_submitter: bool = False):
+def batch_vote_counts(db, week_ids):
+    if not week_ids:
+        return {}
+    return dict(db.query(models.Vote.film_id, func.count(models.Vote.id))
+                .filter(models.Vote.week_id.in_(week_ids))
+                .group_by(models.Vote.film_id).all())
+
+
+def week_payload(db: Session, week: models.Week, include_submitter: bool = False, vote_counts=None):
     state = phase(week)
     # ── FIX: single GROUP BY query instead of loading all votes into memory
-    counts = dict(
+    counts = vote_counts if vote_counts is not None else dict(
         db.query(models.Vote.film_id, func.count(models.Vote.id))
           .filter(models.Vote.week_id == week.id)
           .group_by(models.Vote.film_id)
@@ -541,13 +585,20 @@ def login(body: dict = Body(...), db: Session = Depends(get_db)):
     if not username or not password:
         raise HTTPException(status_code=400, detail="username and password required")
 
-    u = db.query(models.User).filter(models.User.username == username).first()
+    u = (db.query(models.User)
+         .options(load_only(models.User.id, models.User.username, models.User.password_hash,
+                            models.User.must_change_password))
+         .filter(models.User.username == username).first())
     if not u or not verify_password(password, u.password_hash):
         raise HTTPException(status_code=401, detail="invalid credentials")
 
+    # Snapshot before the session commit expires ORM objects, avoiding a full
+    # user refresh (including legacy embedded avatars) just to build this reply.
+    identity = {"id": u.id, "username": u.username}
+    password_change_required = bool(u.must_change_password)
     token = create_session(db, u)
-    return {"user": {"id": u.id, "username": u.username}, "token": token,
-            "password_change_required": bool(u.must_change_password)}
+    return {"user": identity, "token": token,
+            "password_change_required": password_change_required}
 
 
 @app.post("/auth/change-password")
@@ -587,7 +638,7 @@ def admin_reset_password(user_id: int, body: dict = Body(...), db: Session = Dep
 
 @app.get("/auth/me")
 def me(db: Session = Depends(get_db), authorization: str | None = Header(None)):
-    u = get_current_user(db, authorization)
+    u = get_current_user(db, authorization, include_avatars=True)
     effective_avatar = u.avatar_url or u.letterboxd_avatar_url
     return {
         "id": u.id,
@@ -609,14 +660,7 @@ def set_avatar(
 ):
     user = get_current_user(db, authorization)
     avatar = (body.get("avatar_url") or "").strip()
-
-    if avatar and not (avatar.startswith("https://") or avatar.startswith("http://") or avatar.startswith("data:image/")):
-        raise HTTPException(400, "avatar_url must be a valid URL or base64 data URI")
-
-    if avatar.startswith("data:image/") and len(avatar) > 2_500_000:
-        raise HTTPException(400, "Image too large (max ~2MB)")
-
-    user.avatar_url = avatar or None
+    user.avatar_url = store_avatar(user.id, avatar) if avatar else None
     db.commit()
     db.refresh(user)
     effective_avatar = user.avatar_url or user.letterboxd_avatar_url
@@ -709,7 +753,8 @@ def list_weeks(
         .limit(limit)
         .all()
     )
-    payload = [week_payload(db, w, include_submitter=False) for w in weeks]
+    counts = batch_vote_counts(db, [w.id for w in weeks])
+    payload = [week_payload(db, w, include_submitter=False, vote_counts=counts) for w in weeks]
     log_db_response("/weeks", "paginated archive weeks", len(payload), payload)
     return cache_set(cache_key, payload, ttl=30)
 
@@ -746,9 +791,36 @@ def list_cinema_weeks(
         .limit(limit)
         .all()
     )
-    payload = [week_payload(db, w, include_submitter=False) for w in weeks]
+    counts = batch_vote_counts(db, [w.id for w in weeks])
+    payload = [week_payload(db, w, include_submitter=False, vote_counts=counts) for w in weeks]
     log_db_response("/weeks/cinema", "paginated cinema weeks", len(payload), payload)
     return cache_set(cache_key, payload, ttl=60)
+
+
+@app.get("/weeks/recent-winners")
+def recent_winners(db: Session = Depends(get_db)):
+    cached = cache_get("weeks:recent-winners")
+    if cached is not None:
+        return cached
+    rows = (db.query(models.Week.id, models.Week.title,
+                     models.Film.id.label("film_id"), models.Film.title.label("film_title"),
+                     models.Film.year, models.Film.director, models.Film.poster_url, models.Film.tmdb_id)
+            .join(models.Film, models.Week.winner_film_id == models.Film.id)
+            .filter(models.Week.is_special == False, models.Week.is_open == False)
+            .order_by(models.Week.id.desc()).limit(6).all())
+    payload = [{"id": row.id, "title": row.title, "is_open": False,
+                "winner_film_id": row.film_id, "films": [{
+                    "id": row.film_id, "title": row.film_title, "year": row.year,
+                    "director": row.director, "poster_url": row.poster_url, "tmdb_id": row.tmdb_id}]} for row in rows]
+    return cache_set("weeks:recent-winners", payload, ttl=60)
+
+
+@app.get("/weeks/{week_id}/gate")
+def get_week_gate(week_id: int, db: Session = Depends(get_db)):
+    week = db.query(models.Week).filter(models.Week.id == week_id).first()
+    if not week:
+        raise HTTPException(404, "Week not found")
+    return {"first_vote_gate": first_vote_gate(db, week)}
 
 
 @app.get("/weeks/{week_id}")
@@ -907,7 +979,12 @@ def admin_list_users(
     authorization: str | None = Header(None),
 ):
     require_admin_user(db, authorization)
-    users = db.query(models.User).order_by(func.lower(models.User.username)).limit(500).all()
+    users = (db.query(models.User)
+             .options(load_only(models.User.id, models.User.username, models.User.is_admin,
+                                models.User.letterboxd_username, models.User.avatar_url,
+                                models.User.letterboxd_avatar_url, models.User.is_banned,
+                                models.User.ban_reason, models.User.banned_at))
+             .order_by(func.lower(models.User.username)).limit(500).all())
     return [{
         "id": u.id, "username": u.username, "is_admin": bool(u.is_admin),
         "letterboxd_username": u.letterboxd_username,
@@ -1089,7 +1166,8 @@ def admin_list_weeks(
         .limit(limit)
         .all()
     )
-    payload = [week_payload(db, w, include_submitter=True) for w in weeks]
+    counts = batch_vote_counts(db, [w.id for w in weeks])
+    payload = [week_payload(db, w, include_submitter=True, vote_counts=counts) for w in weeks]
     log_db_response("/admin/weeks", "paginated admin weeks", len(payload), payload)
     return payload
 
@@ -1548,7 +1626,13 @@ def _tmdb_id_from_lb_url(url: str) -> int | None:
     return None
 
 
-def fetch_and_sync_letterboxd(db: Session, user: models.User) -> dict:
+def letterboxd_film_lookup(db):
+    return {(title.lower(), year): tmdb_id for title, year, tmdb_id in (
+        db.query(models.Film.title, models.Film.year, models.Film.tmdb_id)
+        .filter(models.Film.tmdb_id.isnot(None)).limit(1000).all())}
+
+
+def fetch_and_sync_letterboxd(db: Session, user: models.User, tmdb_lookup=None) -> dict:
     lb_username = (user.letterboxd_username or "").strip()
     if not lb_username:
         return {"synced": 0, "avatar_url": None, "error": "no letterboxd username set"}
@@ -1623,15 +1707,8 @@ def fetch_and_sync_letterboxd(db: Session, user: models.User) -> dict:
 
     # ── FIX: pre-load TMDB IDs from our films table in one query —
     # avoids one DB hit per RSS item
-    tmdb_lookup: dict[tuple, int] = {}
-    film_rows = (
-        db.query(models.Film.title, models.Film.year, models.Film.tmdb_id)
-        .filter(models.Film.tmdb_id.isnot(None))
-        .limit(1000)
-        .all()
-    )
-    for title_val, year_val, tmdb_id_val in film_rows:
-        tmdb_lookup[(title_val.lower(), year_val)] = tmdb_id_val
+    if tmdb_lookup is None:
+        tmdb_lookup = letterboxd_film_lookup(db)
 
     for item in items:
         watched_date_el = item.find("lb:watchedDate", ns)
@@ -1729,7 +1806,7 @@ def set_letterboxd_username(
     user = get_current_user(db, authorization)
 
     if "avatar_url" in body:
-        user.letterboxd_avatar_url = (body["avatar_url"] or "").strip() or None
+        user.letterboxd_avatar_url = store_avatar(user.id, (body["avatar_url"] or "").strip()) if body["avatar_url"] else None
         db.commit()
         db.refresh(user)
         return {
@@ -1776,6 +1853,7 @@ def sync_letterboxd(
     db.query(models.LetterboxdEntry).filter(
         models.LetterboxdEntry.user_id == user.id
     ).delete()
+    db.info.setdefault("cache_prefixes", set()).update(("letterboxd:", "profile:"))
     db.commit()
 
     result = fetch_and_sync_letterboxd(db, user)
@@ -1848,6 +1926,7 @@ def admin_sync_all_letterboxd(
         .all()
     )
 
+    tmdb_lookup = letterboxd_film_lookup(db)
     results = []
     synced_total = 0
     errors = 0
@@ -1864,7 +1943,7 @@ def admin_sync_all_letterboxd(
             user.username,
             lb_username,
         )
-        result = fetch_and_sync_letterboxd(db, user)
+        result = fetch_and_sync_letterboxd(db, user, tmdb_lookup=tmdb_lookup)
         synced = int(result.get("synced") or 0)
         error = result.get("error")
         synced_total += synced
@@ -1984,6 +2063,36 @@ def get_all_members_letterboxd(
 ALLOWED_EMOJIS = {"👍", "😐", "67", "🇮🇱"}
 
 
+@app.get("/films/reactions/batch")
+def get_reactions_batch(film_ids: str, db: Session = Depends(get_db),
+                        authorization: str | None = Header(None)):
+    try:
+        parts = film_ids.split(",")
+        if len(parts) > MAX_LIST_LIMIT:
+            raise ValueError()
+        ids = sorted({int(value) for value in parts})
+        if not ids or any(value <= 0 for value in ids):
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(422, "Provide 1 to 100 positive film IDs")
+    result = {str(film_id): {"counts": {}, "total": 0, "emoji": None} for film_id in ids}
+    for film_id, emoji, count in (db.query(models.Reaction.film_id, models.Reaction.emoji,
+            func.count(models.Reaction.id)).filter(models.Reaction.film_id.in_(ids))
+            .group_by(models.Reaction.film_id, models.Reaction.emoji).all()):
+        result[str(film_id)]["counts"][emoji] = count
+        result[str(film_id)]["total"] += count
+    if authorization:
+        try:
+            user = get_current_user(db, authorization)
+        except HTTPException:
+            user = None
+        if user:
+            for film_id, emoji in (db.query(models.Reaction.film_id, models.Reaction.emoji)
+                    .filter(models.Reaction.film_id.in_(ids), models.Reaction.user_id == user.id).all()):
+                result[str(film_id)]["emoji"] = emoji
+    return result
+
+
 @app.get("/films/{film_id}/reactions")
 def get_reactions(film_id: int, db: Session = Depends(get_db)):
     rows = (
@@ -2091,22 +2200,13 @@ def get_chat(
     week_id: int,
     since_id: int = Query(0, ge=0),
     limit: int = Query(CHAT_LIMIT, ge=1, le=MAX_LIST_LIMIT),
+    compact: bool = False,
     db: Session = Depends(get_db),
 ):
     limit = clamp_limit(limit, default=CHAT_LIMIT)
-    query = (
-        db.query(
-            models.ChatMessage.id,
-            models.ChatMessage.content,
-            models.ChatMessage.created_at,
-            models.User.id.label("user_id"),
-            models.User.username,
-            models.User.avatar_url,
-            models.User.letterboxd_avatar_url,
-        )
-        .join(models.User, models.ChatMessage.user_id == models.User.id)
-        .filter(models.ChatMessage.week_id == week_id)
-    )
+    query = db.query(models.ChatMessage.id, models.ChatMessage.content,
+                     models.ChatMessage.created_at, models.ChatMessage.user_id).filter(
+                         models.ChatMessage.week_id == week_id)
     if since_id:
         query = query.filter(models.ChatMessage.id > since_id).order_by(models.ChatMessage.id.asc())
     else:
@@ -2114,20 +2214,19 @@ def get_chat(
     rows = query.limit(limit).all()
     if not since_id:
         rows = list(reversed(rows))
-    payload = [
-        {
-            "id": m.id,
-            "content": m.content,
-            "created_at": m.created_at,
-            "user": {
-                "id": m.user_id,
-                "username": m.username,
-                "avatar_url": m.avatar_url or m.letterboxd_avatar_url,
-            },
-        }
-        for m in rows
-    ]
-    log_db_response("/weeks/{week_id}/chat", "chat messages incremental" if since_id else "latest chat messages", len(payload), payload)
+    users = {}
+    if rows:
+        authors = (db.query(models.User.id, models.User.username, models.User.avatar_url,
+                           models.User.letterboxd_avatar_url)
+                   .filter(models.User.id.in_({m.user_id for m in rows})).all())
+        users = {str(u.id): {"id": u.id, "username": u.username,
+                            "avatar_url": u.avatar_url or u.letterboxd_avatar_url} for u in authors}
+    messages = [{"id": m.id, "content": m.content, "created_at": m.created_at,
+                 "user_id": m.user_id} for m in rows]
+    payload = {"messages": messages, "users": users} if compact else [
+        {"id": m["id"], "content": m["content"], "created_at": m["created_at"],
+         "user": users[str(m["user_id"])]} for m in messages]
+    log_db_response("/weeks/{week_id}/chat", "incremental chat", len(rows), payload)
     return payload
 
 
@@ -2416,7 +2515,11 @@ def leaderboard_rank_for_user(db: Session, username: str) -> int | None:
 
 @app.get("/users/{username}/profile")
 def get_user_profile(username: str, db: Session = Depends(get_db)):
-    """Public profile data for a user — optimised: 5 queries instead of N+1."""
+    """Bounded public profile with a short, mutation-aware response cache."""
+    cache_key = f"profile:{username.lower()}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
     user = (
         db.query(
             models.User.id,
@@ -2449,7 +2552,7 @@ def get_user_profile(username: str, db: Session = Depends(get_db)):
                 models.Film.tmdb_id,
                 models.Film.week_id,
             ),
-            joinedload(models.Film.week),
+            joinedload(models.Film.week).load_only(models.Week.id, models.Week.title, models.Week.is_open, models.Week.winner_film_id),
         )
         .order_by(models.Film.id.desc())
         .limit(MAX_LIST_LIMIT)
@@ -2566,7 +2669,7 @@ def get_user_profile(username: str, db: Session = Depends(get_db)):
         ],
     }
     log_db_response("/users/{username}/profile", "public user profile", len(submitted_list), payload)
-    return payload
+    return cache_set(cache_key, payload, ttl=30)
 
 
 # ─────────────────────────────────────────────

@@ -9,3 +9,5 @@ requests
 rapidfuzz
 # Both the application and Alembic explicitly use postgresql+psycopg2.
 psycopg2-binary
+
+Pillow>=11.3.0

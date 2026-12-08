@@ -162,6 +162,10 @@ Endpoints mais importantes para vigiar:
 
 ## Supabase e egress
 
+Avatar Storage rollout, explicit migration/rollback commands, and measured
+before/after comparisons: [avatar-storage-migration.md](docs/avatar-storage-migration.md).
+The data migration must be approved separately; it never runs on startup.
+
 A app usa:
 
 - paginacao;

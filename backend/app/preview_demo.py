@@ -33,7 +33,9 @@ def preview_data(path: str, stage: str):
     path = path.split("?", 1)[0]
     if path == "/weeks/current":
         return demo_week(stage)
-    if path == "/weeks":
+    if path == "/films/reactions/batch":
+        return {str(film["id"]): {"counts": {}, "total": 0, "emoji": None} for film in FILMS}
+    if path in {"/weeks", "/weeks/recent-winners"}:
         return []
     if path.startswith("/films/") and path.endswith("/details"):
         film = next((film for film in FILMS if path == f'/films/{film["id"]}/details'), None)

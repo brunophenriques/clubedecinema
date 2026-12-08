@@ -56,18 +56,47 @@ async function getLbMembers() {
   return _lbMembers;
 }
 
-function invalidateLbCache() { _lbMembers = null; }
+function invalidateLbCache() {
+  _lbMembers = null;
+  for (const key of _apiCache.keys()) if (key.startsWith("/letterboxd/")) _apiCache.delete(key);
+}
 
 /* ── Reactions ── */
 const REACTION_EMOJIS = ["👍", "😐", "67", "🇮🇱"];
 function encodeEmoji(e) { return encodeURIComponent(e).replace(/%/g, "_"); }
 
+// Coalesce all reaction widgets rendered in the same turn into one request.
+const _reactionQueue = new Map();
+function reactionData(filmId) {
+  return new Promise((resolve, reject) => {
+    const key = String(filmId);
+    const waiting = _reactionQueue.get(key) || [];
+    waiting.push({ resolve, reject });
+    _reactionQueue.set(key, waiting);
+    if ([..._reactionQueue.values()].reduce((n, items) => n + items.length, 0) !== 1) return;
+    queueMicrotask(async () => {
+      const batch = new Map(_reactionQueue);
+      _reactionQueue.clear();
+      try {
+        const ids = [...batch.keys()];
+        // Bounded chunks also support the expanded film view.
+        for (let offset = 0; offset < ids.length; offset += 100) {
+          const chunk = ids.slice(offset, offset + 100);
+          const data = await apiGet(`/films/reactions/batch?film_ids=${chunk.join(",")}`, {auth: !!getToken()});
+          for (const id of chunk) for (const waiter of batch.get(id)) waiter.resolve(data[id]);
+        }
+      } catch (error) {
+        for (const waiting of batch.values()) for (const waiter of waiting) waiter.reject(error);
+      }
+    });
+  });
+}
+
 async function loadReactions(filmId) {
   try {
-    const [counts, mine] = await Promise.all([
-      apiGet(`/films/${filmId}/reactions`),
-      getToken() ? apiGet(`/films/${filmId}/reactions/me`, { auth: true }) : Promise.resolve({ emoji: null }),
-    ]);
+    const data = await reactionData(filmId);
+    const counts = data;
+    const mine = data;
 
     const chipsEl = document.getElementById(`chips-${filmId}`);
     if (!chipsEl) return;
@@ -135,6 +164,7 @@ function toast(message, type = "info", ms = 3400) {
 
 /* ── HTTP helpers ── */
 const _apiCache = new Map();
+const _apiPending = new Map();
 
 async function apiGet(path, { auth = false, cacheTtl = 0 } = {}) {
   const cacheKey = auth ? "" : path;
@@ -142,9 +172,14 @@ async function apiGet(path, { auth = false, cacheTtl = 0 } = {}) {
     const hit = _apiCache.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) return hit.value;
   }
-  const value = await request(`${API}${path}`, { auth });
-  if (cacheTtl && cacheKey) _apiCache.set(cacheKey, { expiresAt: Date.now() + cacheTtl, value });
-  return value;
+  const pendingKey = `${auth ? getToken() : "public"}:${path}`;
+  if (_apiPending.has(pendingKey)) return _apiPending.get(pendingKey);
+  const pending = request(`${API}${path}`, { auth }).then(value => {
+    if (cacheTtl && cacheKey) _apiCache.set(cacheKey, { expiresAt: Date.now() + cacheTtl, value });
+    return value;
+  }).finally(() => _apiPending.delete(pendingKey));
+  _apiPending.set(pendingKey, pending);
+  return pending;
 }
 
 async function apiPost(path, body, { auth = false } = {}) {
@@ -935,10 +970,11 @@ function renderFirstVoteGate(week) {
       return;
     }
     try {
-      const updated = await apiGet(`/weeks/${week.id}`);
+      const updated = await apiGet(`/weeks/${week.id}/gate`);
       if (generation !== firstVotePollGeneration || _chatWeekId !== week.id) return;
       if (!updated.first_vote_gate) {
-        render(updated);
+        const fullWeek = await apiGet(`/weeks/${week.id}`);
+        if (generation === firstVotePollGeneration && _chatWeekId === week.id) render(fullWeek);
         return;
       }
     } catch { /* Retry later without rebuilding the page. */ }
@@ -950,6 +986,7 @@ function renderFirstVoteGate(week) {
 }
 
 function render(week) {
+  if (_chatWeekId !== null && _chatWeekId !== week.id) { closeChat(); _chatGeneration++; }
   _chatWeekId = week.id;
   renderFirstVoteGate(week);
   const previewTitle = new URLSearchParams(window.location.search).get("previewTitle");
@@ -1055,8 +1092,8 @@ async function loadClubWatched() {
   if (!section) return;
 
   try {
-    // Get last 5 closed weeks with winners
-    const weeks = await apiGet("/weeks?limit=20", { cacheTtl: 30000 });
+    // Fetch only the six winning films needed by this section
+    const weeks = await apiGet("/weeks/recent-winners", { cacheTtl: 30000 });
     const winners = weeks
       .filter(w => !w.is_open && w.winner_film_id)
       .slice(0, 6);
@@ -1396,19 +1433,41 @@ let _chatPollInterval = null;
 let _chatLastCount = 0;
 let _chatMessages = [];
 let _chatLastId = 0;
+let _chatRequestedWeek = null;
+let _chatGeneration = 0;
+let _chatInFlight = null;
+let _chatDelay = 12000;
+
+function chatIsOpen() { return el("chatPanel")?.classList.contains("chat-panel--open"); }
+function scheduleChatPoll() {
+  clearTimeout(_chatPollInterval);
+  if (!chatIsOpen() || document.hidden) return;
+  _chatPollInterval = setTimeout(async () => {
+    await fetchChat(false);
+    scheduleChatPoll();
+  }, _chatDelay);
+}
 
 function openChat(weekId, weekTitle) {
+  clearTimeout(_chatPollInterval);
   _chatWeekId = weekId;
   el("chatWeekLabel").textContent = weekTitle || `Semana #${weekId}`;
   el("chatPanel").classList.add("chat-panel--open");
   el("chatOverlay").classList.add("chat-overlay--visible");
   document.body.style.overflow = "hidden";
   el("chatBadge").style.display = "none";
-  _chatLastCount = 0;
-  _chatMessages = [];
-  _chatLastId = 0;
-  fetchChat(true);
-  _chatPollInterval = setInterval(() => fetchChat(false), 12000);
+  _chatDelay = 12000;
+  if (_chatRequestedWeek !== weekId) {
+    _chatRequestedWeek = weekId;
+    _chatGeneration++;
+    _chatMessages = [];
+    _chatLastId = 0;
+    _chatLastCount = 0;
+    el("chatMessages").innerHTML = "";
+  }
+  // Refresh the snapshot on reopen so deletions remain visible, while retaining
+  // the existing display until it arrives. Repeated opens share the request.
+  fetchChat(true).finally(scheduleChatPoll);
   setTimeout(() => el("chatInput")?.focus(), 300);
 }
 
@@ -1416,29 +1475,53 @@ function closeChat() {
   el("chatPanel").classList.remove("chat-panel--open");
   el("chatOverlay").classList.remove("chat-overlay--visible");
   document.body.style.overflow = "";
-  if (_chatPollInterval) { clearInterval(_chatPollInterval); _chatPollInterval = null; }
+  clearTimeout(_chatPollInterval);
+  _chatPollInterval = null;
 }
 
+document.addEventListener("visibilitychange", () => {
+  clearTimeout(_chatPollInterval);
+  if (!document.hidden && chatIsOpen()) {
+    _chatDelay = 12000;
+    fetchChat(false).finally(scheduleChatPoll);
+  }
+});
+
 async function fetchChat(initial = false) {
-  if (!_chatWeekId) return;
-  try {
-    const path = initial || !_chatLastId
-      ? `/weeks/${_chatWeekId}/chat?limit=50`
-      : `/weeks/${_chatWeekId}/chat?since_id=${_chatLastId}&limit=50`;
-    const msgs = await apiGet(path);
-    if (initial) _chatMessages = msgs;
-    else if (msgs.length) {
-      const seen = new Set(_chatMessages.map(m => m.id));
-      _chatMessages = _chatMessages.concat(msgs.filter(m => !seen.has(m.id))).slice(-100);
-    }
-    if (_chatMessages.length) _chatLastId = Math.max(..._chatMessages.map(m => Number(m.id) || 0));
-    renderChatMessages(_chatMessages);
-    // Update badge if panel closed
-    if (!el("chatPanel").classList.contains("chat-panel--open") && _chatMessages.length > _chatLastCount) {
-      el("chatBadge").style.display = "";
-      el("chatBadge").textContent = _chatMessages.length - _chatLastCount;
-    }
-  } catch {}
+  if (!_chatWeekId || document.hidden) return;
+  const weekId = _chatWeekId;
+  const generation = _chatGeneration;
+  if (_chatInFlight?.generation === generation) {
+    const pending = _chatInFlight;
+    await pending.promise;
+    // Explicit snapshot refreshes (including deletion) must not be lost behind
+    // an already running incremental poll.
+    if (initial && !pending.initial) return fetchChat(true);
+    return;
+  }
+  const operation = {generation, initial};
+  operation.promise = (async () => {
+    try {
+      const cursor = initial || !_chatLastId ? "" : `&since_id=${_chatLastId}`;
+      const data = await apiGet(`/weeks/${weekId}/chat?limit=50&compact=true${cursor}`);
+      if (generation !== _chatGeneration || weekId !== _chatWeekId) return;
+      const msgs = Array.isArray(data) ? data : data.messages.map(m => ({...m, user: data.users[String(m.user_id)]}));
+      if (initial) {
+        _chatMessages = msgs;
+        el("chatMessages").innerHTML = "";
+      } else if (msgs.length) {
+        const seen = new Set(_chatMessages.map(m => m.id));
+        _chatMessages = _chatMessages.concat(msgs.filter(m => !seen.has(m.id))).sort((a, b) => a.id - b.id).slice(-100);
+      }
+      if (initial) _chatLastId = 0;
+      if (msgs.length) _chatLastId = Math.max(_chatLastId, ...msgs.map(m => Number(m.id) || 0));
+      _chatDelay = msgs.length ? 12000 : Math.min(_chatDelay * 2, 60000);
+      renderChatMessages(_chatMessages);
+    } catch { if (generation === _chatGeneration) _chatDelay = Math.min(_chatDelay * 2, 60000); }
+  })();
+  _chatInFlight = operation;
+  try { await operation.promise; }
+  finally { if (_chatInFlight === operation) _chatInFlight = null; }
 }
 
 function renderChatMessages(msgs) {
@@ -1450,8 +1533,8 @@ function renderChatMessages(msgs) {
   const wasAtBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 60;
   const prevCount = container.querySelectorAll(".chat-msg").length;
 
-  // Only re-render if count changed
-  if (msgs.length === prevCount) return;
+  // A full rolling window can change even when its count stays the same.
+  if (msgs.length === prevCount && container.lastElementChild?.dataset.id === String(msgs.at(-1)?.id)) return;
 
   container.innerHTML = "";
   const me = _currentUser;
@@ -1499,10 +1582,17 @@ async function sendChatMessage() {
   input.disabled = true;
 
   try {
-    await apiPost(`/weeks/${_chatWeekId}/chat`, { content }, { auth: true });
+    const sentWeek = _chatWeekId;
+    const msg = await apiPost(`/weeks/${sentWeek}/chat`, { content }, { auth: true });
+    if (_chatWeekId === sentWeek) {
+      if (!_chatMessages.some(item => item.id === msg.id)) _chatMessages = _chatMessages.concat(msg).sort((a, b) => a.id - b.id).slice(-100);
+      // Do not advance the polling cursor: other users may have posted between polls.
+      renderChatMessages(_chatMessages);
+    }
     input.value = "";
     input.style.height = "auto";
-    await fetchChat();
+    _chatDelay = 12000;
+    scheduleChatPoll();
   } catch (e) {
     toast(String(e?.message || "Erro ao enviar."), "error");
   } finally {
