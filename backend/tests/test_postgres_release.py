@@ -45,6 +45,13 @@ class PostgreSQLReleaseTests(unittest.TestCase):
             c.execute(text("INSERT INTO ban_requirements (id,user_id,title) VALUES (1,1,'required')"))
             c.execute(text("SELECT setval(pg_get_serial_sequence('films','id'), 1, true)"))
             self.before = self.snapshot(c)
+            existing = {row[0] for row in c.execute(text("SELECT rolname FROM pg_roles WHERE rolname IN ('anon', 'authenticated')"))}
+            self.supabase_roles = existing == {'anon', 'authenticated'}
+            if self.supabase_roles:
+                # Simulate projects that grant new tables and sequences to API roles.
+                c.execute(text(f'GRANT USAGE ON SCHEMA "{self.schema}" TO anon, authenticated'))
+                c.execute(text(f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{self.schema}" GRANT ALL ON TABLES TO anon, authenticated'))
+                c.execute(text(f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{self.schema}" GRANT ALL ON SEQUENCES TO anon, authenticated'))
         command.upgrade(self.config, 'head')
         with self.engine.connect() as c: self.assertEqual(self.before, self.snapshot(c))
         # Import safely after the scoped URL is set; explicitly replace cached factories.
@@ -87,6 +94,34 @@ class PostgreSQLReleaseTests(unittest.TestCase):
         with self.engine.connect() as c: self.assertEqual(self.before,self.snapshot(c))
         self.command.upgrade(self.config,'head')
         with self.engine.connect() as c: self.assertEqual(self.before,self.snapshot(c))
+
+    def test_rls_and_api_role_privileges(self):
+        tables = ('submission_lotteries','submission_lottery_entries','submission_lottery_rotation','submission_lottery_drafts')
+        with self.engine.connect() as c:
+            for table in tables:
+                secured = c.execute(text("SELECT relrowsecurity FROM pg_class WHERE oid = CAST(:name AS regclass)"), {'name': table}).scalar_one()
+                self.assertTrue(secured, table)
+                public = c.execute(text("SELECT count(*) FROM pg_class, LATERAL aclexplode(coalesce(relacl, acldefault('r', relowner))) a WHERE oid = CAST(:name AS regclass) AND a.grantee=0"), {'name': table}).scalar_one()
+                self.assertEqual(public, 0, table)
+                if self.supabase_roles:
+                    for role in ('anon','authenticated'):
+                        for privilege in ('SELECT','INSERT','UPDATE','DELETE'):
+                            allowed = c.execute(text("SELECT has_table_privilege(:role, :name, :privilege)"), {'role': role, 'name': table, 'privilege': privilege}).scalar_one()
+                            self.assertFalse(allowed, (table, role, privilege))
+            if self.supabase_roles:
+                for sequence in ('submission_lotteries_id_seq','submission_lottery_entries_id_seq'):
+                    for role in ('anon','authenticated'):
+                        for privilege in ('USAGE','SELECT','UPDATE'):
+                            allowed = c.execute(text("SELECT has_sequence_privilege(:role, :name, :privilege)"), {'role': role, 'name': sequence, 'privilege': privilege}).scalar_one()
+                            self.assertFalse(allowed, (sequence, role, privilege))
+        if self.supabase_roles:
+            from sqlalchemy.exc import DBAPIError
+            for role in ('anon', 'authenticated'):
+                with self.assertRaises(DBAPIError) as caught:
+                    with self.engine.begin() as c:
+                        c.execute(text('SET LOCAL ROLE ' + role))
+                        c.execute(text('SELECT * FROM submission_lottery_drafts'))
+                self.assertEqual(caught.exception.orig.pgcode, '42501')
 
     def test_simultaneous_confirmation_and_uniqueness(self):
         token=self.draw()['token']
