@@ -2,6 +2,8 @@ from fastapi import FastAPI, Depends, HTTPException, Body, Header, Query, Reques
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session, joinedload, selectinload, load_only
 from sqlalchemy import func, event, String, cast, inspect
+from sqlalchemy.exc import IntegrityError, OperationalError
+from .lottery import select_members
 import json
 import logging
 import os
@@ -717,6 +719,7 @@ def current_week(db: Session = Depends(get_db)):
     if not week:
         raise HTTPException(404, "No week created yet")
     payload = week_payload(db, week, include_submitter=False)
+    payload["lottery"] = lottery_public(db, week.id)
     log_db_response("/weeks/current", "current week with films and vote counts", len(payload.get("films", [])), payload)
     return payload
 
@@ -861,6 +864,7 @@ def submit_film(
     week = db.query(models.Week).filter(models.Week.id == week_id).first()
     if not week:
         raise HTTPException(status_code=404, detail="Week not found")
+    require_lottery_submitter(db, week_id, user.id)
     if not week.is_open:
         raise HTTPException(status_code=400, detail="Week is closed")
 
@@ -881,6 +885,9 @@ def submit_film(
     if not title:
         raise HTTPException(status_code=400, detail="title required")
 
+    # External metadata must never run while a week or member row is locked.
+    user_id = user.id
+    db.rollback()
     submitted_title = title
     submitted_year = year
     manual_poster_url = body.get("poster_url")
@@ -915,7 +922,18 @@ def submit_film(
         needs_review=needs_review,
     )
 
+    # Serialize against confirmation and recheck all mutable eligibility after metadata lookup.
+    week = db.query(models.Week).filter(models.Week.id == week_id).with_for_update().populate_existing().first()
+    if not week:
+        raise HTTPException(404, "Week not found")
     require_submissions(week)
+    user = db.query(models.User).filter_by(id=user_id).with_for_update().populate_existing().first()
+    if not user:
+        raise HTTPException(401, "User not found")
+    require_participation_allowed(db, user)
+    require_lottery_submitter(db, week_id, user_id)
+    if db.query(models.Film.id).filter_by(week_id=week_id, submitter_key=submitter_key).first():
+        raise HTTPException(409, "You already submitted a film this week")
     db.add(film)
     db.commit()
     db.refresh(week)
@@ -1097,6 +1115,123 @@ def admin_unban_user(
     return {"ok": True}
 
 
+def lottery_public(db: Session, week_id: int):
+    lottery = db.query(models.Lottery).filter_by(week_id=week_id).first()
+    if not lottery:
+        return None
+    entries = db.query(models.LotteryEntry).filter_by(lottery_id=lottery.id).order_by(models.LotteryEntry.username).all()
+    return {"confirmed_at": lottery.confirmed_at, "members": [
+        {"id": e.user_id, "username": e.username, "status": e.status} for e in entries]}
+
+
+def require_lottery_submitter(db: Session, week_id: int, user_id: int):
+    lottery = db.query(models.Lottery.id).filter_by(week_id=week_id).first()
+    if lottery and not db.query(models.LotteryEntry.id).filter_by(
+            lottery_id=lottery.id, user_id=user_id, status="selected").first():
+        raise HTTPException(403, "Não foste selecionado para submeter nesta semana.")
+
+
+def lottery_week(db: Session, week_id: int, lock=False, submissions_required=True):
+    query = db.query(models.Week).filter_by(id=week_id)
+    week = (query.with_for_update() if lock else query).first()
+    current = db.query(func.max(models.Week.id)).filter(models.Week.is_special == False).scalar()
+    if not week or week.id != current or week.is_special:
+        raise HTTPException(404, "Semana atual não encontrada.")
+    if submissions_required:
+        require_submissions(week)
+    return week
+
+
+def lottery_snapshot(db: Session, unavailable=(), lock=False):
+    query = db.query(models.User.id, models.User.username, models.User.is_banned).order_by(models.User.id)
+    users = (query.with_for_update() if lock else query).all()
+    rotations = {r.user_id: r for r in db.query(models.LotteryRotation).all()}
+    excluded = set(unavailable)
+    if not excluded.issubset({u.id for u in users}):
+        raise HTTPException(422, "Lista de membros inválida.")
+    return [{"id": u.id, "username": u.username,
+             "status": "banned" if u.is_banned else "unavailable" if u.id in excluded else "eligible",
+             "missed": rotations[u.id].missed if u.id in rotations else 0,
+             "streak": rotations[u.id].streak if u.id in rotations else 0} for u in users]
+
+
+@app.get("/admin/weeks/{week_id}/lottery")
+def admin_lottery(week_id: int, db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    require_admin_user(db, authorization)
+    lottery_week(db, week_id, submissions_required=False)
+    return {"confirmed": lottery_public(db, week_id), "members": lottery_snapshot(db)}
+
+
+@app.post("/admin/weeks/{week_id}/lottery/draw")
+def draw_lottery(week_id: int, body: dict = Body(...), db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    admin = require_admin_user(db, authorization)
+    lottery_week(db, week_id)
+    if db.query(models.Lottery.id).filter_by(week_id=week_id).first():
+        raise HTTPException(409, "O sorteio desta semana já foi confirmado.")
+    unavailable = body.get("unavailable", [])
+    if not isinstance(unavailable, list) or any(type(i) is not int for i in unavailable):
+        raise HTTPException(422, "Lista de membros inválida.")
+    members = lottery_snapshot(db, unavailable)
+    selected = select_members(members)
+    for member in members:
+        if member["status"] == "eligible":
+            member["status"] = "selected" if member["id"] in selected else "missed"
+    # Repeating a draw replaces this administrator's earlier unconfirmed draft.
+    db.query(models.LotteryDraft).filter_by(week_id=week_id, admin_id=admin.id).delete()
+    token = secrets.token_urlsafe(32)
+    db.add(models.LotteryDraft(token=token, week_id=week_id, admin_id=admin.id,
+                               created_at=int(time.time()), snapshot=members))
+    db.commit()
+    return {"token": token, "members": members}
+
+
+@app.post("/admin/weeks/{week_id}/lottery/confirm")
+def confirm_lottery(week_id: int, body: dict = Body(...), db: Session = Depends(get_db), authorization: str | None = Header(None)):
+    admin = require_admin_user(db, authorization)
+    lottery_week(db, week_id, lock=True)
+    if db.query(models.Lottery.id).filter_by(week_id=week_id).first():
+        raise HTTPException(409, "O sorteio desta semana já foi confirmado.")
+    token = body.get("token")
+    if not isinstance(token, str):
+        raise HTTPException(422, "Sorteio inválido.")
+    draft = db.query(models.LotteryDraft).filter_by(token=token, week_id=week_id, admin_id=admin.id).first()
+    if not draft:
+        raise HTTPException(409, "O sorteio expirou ou foi substituído. Repete o sorteio.")
+    members = draft.snapshot
+    unavailable = [m["id"] for m in members if m["status"] == "unavailable"]
+    current = lottery_snapshot(db, unavailable, lock=True)
+    expected = [{**m, "status": "eligible" if m["status"] in ("selected", "missed") else m["status"]} for m in members]
+    if current != expected:
+        raise HTTPException(409, "Os membros, as restrições ou a rotação mudaram. Repete o sorteio.")
+    selected = {m["id"] for m in members if m["status"] == "selected"}
+    submitters = {key for (key,) in db.query(models.Film.submitter_key).filter_by(week_id=week_id).all()}
+    if any(not key.isdigit() or int(key) not in selected for key in submitters):
+        raise HTTPException(409, "Há filmes já submetidos por membros não selecionados. Nenhum filme foi alterado.")
+    lottery = models.Lottery(week_id=week_id, confirmed_by=admin.id, confirmed_at=int(time.time()))
+    db.add(lottery)
+    try:
+        db.flush()
+        rotations = {r.user_id: r for r in db.query(models.LotteryRotation).all()}
+        for member in members:
+            uid, status = member["id"], member["status"]
+            missed = 0 if status == "selected" else member["missed"] + (status == "missed")
+            streak = member["streak"] + 1 if status == "selected" else 0
+            rotation = rotations.get(uid)
+            if not rotation:
+                rotation = models.LotteryRotation(user_id=uid)
+                db.add(rotation)
+            rotation.missed, rotation.streak = missed, streak
+            db.add(models.LotteryEntry(lottery_id=lottery.id, user_id=uid, username=member["username"],
+                status=status, missed_before=member["missed"], streak_before=member["streak"],
+                missed_after=missed, streak_after=streak))
+        db.query(models.LotteryDraft).filter_by(week_id=week_id).delete()
+        db.commit()
+    except (IntegrityError, OperationalError):
+        db.rollback()
+        raise HTTPException(409, "O sorteio ou a rotação foi alterado. Atualiza e tenta novamente.")
+    return lottery_public(db, week_id)
+
+
 @app.get("/admin/weeks/current")
 def admin_current_week(
     db: Session = Depends(get_db),
@@ -1128,7 +1263,9 @@ def admin_current_week(
     )
     if not week:
         raise HTTPException(404, "No week created yet")
-    return week_payload(db, week, include_submitter=True)
+    payload = week_payload(db, week, include_submitter=True)
+    payload["lottery_confirmed"] = db.query(models.Lottery.id).filter_by(week_id=week.id).first() is not None
+    return payload
 
 
 @app.get("/admin/weeks")
@@ -1242,7 +1379,15 @@ def add_film(
         raise HTTPException(400, "title required")
     if not submitter_key:
         raise HTTPException(400, "submitter_key required")
+    if db.query(models.Lottery.id).filter_by(week_id=week_id).first():
+        if not submitter_key.isdigit():
+            raise HTTPException(403, "O membro não foi selecionado no sorteio.")
+        submitter = db.query(models.User).filter_by(id=int(submitter_key)).first()
+        if not submitter or submitter.is_banned:
+            raise HTTPException(403, "O membro não pode participar.")
+        require_lottery_submitter(db, week_id, submitter.id)
 
+    db.rollback()  # Release the read transaction before requesting external metadata.
     submitted_title = title
     submitted_year = year
 
@@ -1278,7 +1423,17 @@ def add_film(
         needs_review=needs_review,
     )
 
+    week = db.query(models.Week).filter(models.Week.id == week_id).with_for_update().populate_existing().first()
+    if not week:
+        raise HTTPException(404, "Week not found")
     require_submissions(week)
+    if db.query(models.Lottery.id).filter_by(week_id=week_id).first():
+        if not submitter_key.isdigit():
+            raise HTTPException(403, "Member is not selected")
+        submitter = db.query(models.User).filter_by(id=int(submitter_key)).with_for_update().populate_existing().first()
+        if not submitter or submitter.is_banned:
+            raise HTTPException(403, "Member cannot participate")
+        require_lottery_submitter(db, week_id, submitter.id)
     db.add(film)
     db.commit()
     db.refresh(week)
@@ -1377,6 +1532,8 @@ def delete_week(
     if not week:
         raise HTTPException(404, "Week not found")
 
+    if db.query(models.Lottery.id).filter_by(week_id=week_id).first():
+        raise HTTPException(409, "Não é possível apagar uma semana com sorteio confirmado.")
     db.delete(week)
     db.commit()
     return {"deleted_week_id": week_id}
@@ -2378,6 +2535,22 @@ def admin_save_backdrop(film_id: int, body: dict = Body(...), db: Session = Depe
     return {"ok": True, "film_id": film.id, "selection": "manual" if path else "automatic"}
 
 
+def cached_letterboxd_film_url(db: Session, tmdb_id: int | None):
+    """Use a film URL from a synced diary entry matched by TMDB ID."""
+    if not tmdb_id:
+        return None
+    from urllib.parse import urlsplit
+    rows = (db.query(models.LetterboxdEntry.letterboxd_url)
+            .filter(models.LetterboxdEntry.tmdb_id == tmdb_id,
+                    models.LetterboxdEntry.letterboxd_url.isnot(None)).limit(20).all())
+    for (value,) in rows:
+        parsed = urlsplit(value)
+        if (parsed.scheme == "https" and parsed.netloc.lower() in {"letterboxd.com", "www.letterboxd.com"}
+                and re.fullmatch(r"/film/[a-zA-Z0-9-]+/?", parsed.path)):
+            return f"https://letterboxd.com{parsed.path.rstrip('/')}/"
+    return None
+
+
 @app.get("/films/{film_id}/details")
 def club_film_details(film_id: int, db: Session = Depends(get_db)):
     film = db.query(models.Film).filter(models.Film.id == film_id).first()
@@ -2391,11 +2564,14 @@ def club_film_details(film_id: int, db: Session = Depends(get_db)):
         "letterboxd_url": letterboxd_url(film.tmdb_id, film.title, film.year),
         "source": "club", "backdrop_url": None,
     }
+    direct_lb = cached_letterboxd_film_url(db, film.tmdb_id)
+    if direct_lb:
+        local["letterboxd_url"] = direct_lb
     saved = featured_backdrop(film) if film.featured_backdrop_path else {}
     local.update(saved)
     if film.tmdb_id:
         try:
-            return {**local, **get_tmdb_details(film.tmdb_id), **saved}
+            return {**local, **get_tmdb_details(film.tmdb_id), **saved, **({"letterboxd_url": direct_lb} if direct_lb else {})}
         except HTTPException:
             local["details_status"] = "unavailable"
     else:

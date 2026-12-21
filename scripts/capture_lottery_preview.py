@@ -1,0 +1,63 @@
+﻿from pathlib import Path
+from playwright.sync_api import sync_playwright, expect
+out = Path('../.local/lottery-screenshots'); out.mkdir(parents=True, exist_ok=True)
+base = 'http://127.0.0.1:18765'
+members = [{'id':i,'username':f'Membro {i}','status':'banned' if i==10 else 'eligible','missed':0,'streak':0} for i in range(1,11)]
+week = {'id':100,'title':'Semana de exemplo','is_open':True,'is_ready':False,'phase':'submissions','films':[],'voting_open':False,'submissions_open':True,'winner_film_id':None,'submission_deadline':None,'voting_deadline':None}
+with sync_playwright() as p:
+ b=p.chromium.launch()
+ for width,height in [(1280,900),(390,844)]:
+  ctx=b.new_context(viewport={'width':width,'height':height},service_workers='block')
+  ctx.add_init_script("localStorage.setItem('cinema_club_token','example-admin')")
+  page=ctx.new_page()
+  page.route('**/auth/me',lambda r:r.fulfill(json={'id':1,'username':'Admin','is_admin':True,'ban':{'is_banned':False}}))
+  page.route('**/admin/weeks/current',lambda r:r.fulfill(json=week))
+  page.route('**/admin/films/needs-review*',lambda r:r.fulfill(json=[]))
+  page.route('**/admin/users',lambda r:r.fulfill(json=[]))
+  page.route('**/admin/weeks/100/lottery',lambda r:r.fulfill(json={'confirmed':None,'members':members}))
+  page.route('**/admin/weeks/100/lottery/draw',lambda r:r.fulfill(json={'token':'sample-token','members':[{**m,'status':'selected' if m['id'] <= 5 else 'missed'} for m in members]}))
+  page.route('**/admin/weeks/100/lottery/confirm',lambda r:r.fulfill(json={'members':members}))
+  page.goto(base+'/admin',wait_until='domcontentloaded')
+  page.wait_for_function("currentWeekData !== null")
+  expect(page.locator('#deleteWeek')).to_be_enabled()
+  page.evaluate("renderCurrent({...currentWeekData, lottery_confirmed:true})")
+  expect(page.locator('#deleteWeek')).to_be_disabled()
+  expect(page.locator('#lotteryDeletionNote')).to_be_visible()
+  page.evaluate("renderCurrent({...currentWeekData, lottery_confirmed:false})")
+  expect(page.locator('#deleteWeek')).to_be_enabled()
+  page.locator('#openLottery').click()
+  page.locator('.lottery-member').first.wait_for()
+  page.screenshot(path=str(out/f'admin-{width}.png'))
+  page.evaluate("document.documentElement.setAttribute('data-theme','dark')")
+  page.screenshot(path=str(out/f'admin-dark-{width}.png'))
+  assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
+  assert page.locator('.lottery-dialog').evaluate('el => el.scrollWidth <= el.clientWidth')
+  page.evaluate("""() => {
+    window.originalLotteryFetch = window.fetch;
+    window.fetch = (...args) => String(args[0]).endsWith('/lottery/draw')
+      ? new Promise((resolve,reject) => { window.releaseLotteryDraw = () => window.originalLotteryFetch(...args).then(resolve,reject); })
+      : window.originalLotteryFetch(...args);
+  }""")
+  page.locator('[data-draw]').click()
+  page.wait_for_function('typeof window.releaseLotteryDraw === "function"')
+  expect(page.locator('.lottery-member input').first).to_be_disabled()
+  # Simulate even a programmatic change while the request is pending.
+  page.evaluate("""() => { const input=document.querySelector('.lottery-member input'); input.checked=true; input.dispatchEvent(new Event('change',{bubbles:true})); window.releaseLotteryDraw(); }""")
+  expect(page.locator('[data-draw]')).to_be_enabled()
+  expect(page.locator('[data-confirm]')).to_be_disabled()
+  page.evaluate("window.fetch=window.originalLotteryFetch")
+  page.locator('[data-draw]').click()
+  expect(page.locator('[data-confirm]')).to_be_enabled()
+  page.locator('[data-confirm]').click()
+  assert page.locator('dialog[open] #_confirmBtn').is_visible()
+  page.locator('#_confirmBtn').click()
+  expect(page.locator('.lottery-dialog')).to_have_count(0)
+  print('admin modal and confirmation',width)
+  ctx.close()
+ ctx=b.new_context(viewport={'width':1280,'height':900},service_workers='block')
+ page=ctx.new_page(); page.goto(base+'/preview?stage=submissions&demo=1',wait_until='domcontentloaded')
+ page.wait_for_selector('.film-card')
+ page.evaluate('''() => { let w = {..._displayedWeek, lottery:{confirmed_at:1,members:[{id:1,username:"Ana",status:"selected"},{id:2,username:"Bruno",status:"missed"},{id:3,username:"Carla",status:"unavailable"}]}}; render(w); document.querySelector('#lotteryResults').scrollIntoView(); }''')
+ page.screenshot(path=str(out/'membros-1280.png'))
+ print('member result screenshot')
+ ctx.close(); b.close()

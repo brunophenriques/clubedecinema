@@ -17,36 +17,13 @@ from sqlalchemy import event
 
 
 class EgressTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        if "app.db" in sys.modules:
-            raise RuntimeError("Run egress tests in a fresh process")
-        cls.temp = tempfile.TemporaryDirectory(prefix="cinema-egress-tests-")
-        cls.env = patch.dict(os.environ, {"DATABASE_URL": "sqlite:///" + (Path(cls.temp.name) / "test.db").as_posix(),
-                                        "SUPABASE_URL": "", "SUPABASE_SERVICE_ROLE_KEY": "",
-                                        "AVATAR_STORAGE_REQUIRED": "false"})
-        cls.env.start()
-        from app import main, db, models, avatars
-        from fastapi.testclient import TestClient
-        cls.main, cls.db, cls.models, cls.avatars = main, db, models, avatars
-        cls.client = TestClient(main.app)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.client.close()
-        cls.db.engine.dispose()
-        cls.env.stop()
-        cls.temp.cleanup()
-
     def setUp(self):
+        from tests.isolated_database import IsolatedDatabase
+        isolated = self.isolated = IsolatedDatabase()
+        self.addCleanup(isolated.close)
+        self.main, self.db, self.models, self.avatars = isolated.main, isolated.db, isolated.models, isolated.avatars
+        self.client, self.temp = isolated.client, isolated.temp
         m = self.models
-        self.db.Base.metadata.create_all(self.db.engine)
-        with self.db.engine.connect() as connection:
-            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
-            for table in self.db.Base.metadata.tables.values():
-                connection.execute(table.delete())
-            connection.commit()
-            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
         self.main.clear_response_cache()
         self.main._rate_buckets.clear()
         self.avatar = "data:image/png;base64," + "A" * 1_000_000
@@ -219,6 +196,7 @@ class EgressTests(unittest.TestCase):
             db.commit()
         backup = Path(self.temp.name) / "migration-full.json"
         with patch.object(migration, "upload_avatar") as upload, patch.object(migration, "write_backup") as save:
+            self.isolated.assert_safe()
             migration.main([])
             upload.assert_not_called()
             save.assert_not_called()
@@ -228,9 +206,11 @@ class EgressTests(unittest.TestCase):
             return f"https://example.supabase.co/storage/v1/object/public/avatars/{uid}/{hashlib.sha256(data).hexdigest()}.webp"
         with patch.dict(os.environ, {"SUPABASE_URL": "https://example.supabase.co", "SUPABASE_SERVICE_ROLE_KEY": "test-secret"}), \
              patch.object(migration, "upload_avatar", side_effect=fake_upload):
+            self.isolated.assert_safe()
             migration.main(["--apply", "--backup", str(backup)])
         with self.db.SessionLocal() as db:
             self.assertTrue(db.get(self.models.User, 1).avatar_url.startswith("https://"))
+        self.isolated.assert_safe()
         migration.main(["--apply", "--rollback", str(backup)])
         with self.db.SessionLocal() as db:
             self.assertEqual(db.get(self.models.User, 1).avatar_url, original)

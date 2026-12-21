@@ -85,7 +85,7 @@ function showConfirm(message) {
         </div>
       </div>
     `;
-    document.body.appendChild(overlay);
+    (document.querySelector("dialog[open]") || document.body).appendChild(overlay);
     const close = (val) => { overlay.remove(); resolve(val); };
     overlay.querySelector("#_cancelBtn").addEventListener("click", () => close(false));
     overlay.querySelector("#_confirmBtn").addEventListener("click", () => close(true));
@@ -608,6 +608,7 @@ function renderCurrent(week) {
   if (!week) {
     if (status) status.innerHTML = `<span class="muted">Sem semana criada ainda.</span>`;
     if (box) box.innerHTML = "";
+    if ($("lotteryDeletionNote")) $("lotteryDeletionNote").hidden = true;
     [startBtn, stopBtn, closeBtn, openBtn, deleteBtn].forEach(b => { if (b) b.disabled = true; });
     return;
   }
@@ -645,7 +646,7 @@ function renderCurrent(week) {
           <div class="admin-title">
             ${escapeHtml(f.title)} ${f.year ? `(${f.year})` : ""}
             ${f.needs_review ? `<span class="badge badge--warn">Rever</span>` : ""}
-            ${isWinner ? `<span class="badge" style="background:var(--gold-dim);border-color:rgba(200,150,62,.3);color:#8B6020">🏆 Vencedor</span>` : ""}
+            ${isWinner ? `<span class="badge" style="background:var(--gold-dim);border-color:rgba(200,150,62,.3);color:var(--gold)">🏆 Vencedor</span>` : ""}
           </div>
           <div class="admin-meta">submitter: <strong>${escapeHtml(f.submitter_key || "—")}</strong> · votos: ${f.votes}</div>
           <div class="admin-meta">submetido: ${escapeHtml(f.submitted_title || "—")} · ${f.submitted_year || "—"} · tmdb: ${f.tmdb_id ?? "—"} · score: ${ms}</div>
@@ -683,7 +684,12 @@ function renderCurrent(week) {
   if (stopBtn)  stopBtn.disabled  = !week.voting_open;
   if (closeBtn) closeBtn.disabled = !week.is_open;
   if (openBtn)  openBtn.disabled  = !!week.is_open;
-  if (deleteBtn) deleteBtn.disabled = false;
+  if (deleteBtn) {
+    deleteBtn.disabled = !!week.lottery_confirmed;
+    deleteBtn.title = week.lottery_confirmed ? "N\u00e3o é possível apagar uma semana com sorteio confirmado." : "";
+  }
+  const deletionNote = $("lotteryDeletionNote");
+  if (deletionNote) deletionNote.hidden = !week.lottery_confirmed;
 }
 
 /* ── Load ── */
@@ -901,4 +907,76 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   await refreshAuthState();
   await load();
+});
+
+
+async function openLotteryDialog() {
+  const week = currentWeekData;
+  if (!week) return;
+  const dialog = document.createElement("dialog");
+  dialog.className = "submission-dialog lottery-dialog";
+  dialog.setAttribute("aria-labelledby", "lotteryTitle");
+  dialog.innerHTML = `<button type="button" class="btn dialog-close" aria-label="Fechar">×</button>
+    <h2 id="lotteryTitle">Sorteio de submissões</h2>
+    <p class="muted">Marca os membros indisponíveis. As restrições de participação são respeitadas.</p>
+    <div class="lottery-members" aria-live="polite">A carregar…</div>
+    <p class="lottery-count" aria-live="polite"></p><div class="lottery-result" aria-live="polite"></div>
+    <p class="lottery-error" role="alert"></p>
+    <div class="hero-actions"><button class="btn" data-close type="button">Cancelar</button>
+    <button class="btn" data-draw type="button" disabled>Efetuar sorteio</button>
+    <button class="btn primary" data-confirm type="button" disabled>Confirmar sorteio</button></div>`;
+  document.body.append(dialog);
+  const close = () => dialog.close();
+  dialog.addEventListener("close", () => dialog.remove());
+  dialog.querySelector(".dialog-close").onclick = close;
+  dialog.querySelector("[data-close]").onclick = close;
+  dialog.showModal();
+  const list = dialog.querySelector(".lottery-members"), count = dialog.querySelector(".lottery-count");
+  const result = dialog.querySelector(".lottery-result"), error = dialog.querySelector(".lottery-error");
+  const draw = dialog.querySelector("[data-draw]"), confirm = dialog.querySelector("[data-confirm]");
+  let token = null, generation = 0;
+  function updateCount() {
+    const eligible = list.querySelectorAll('input:not(:disabled):not(:checked)').length;
+    count.textContent = `${eligible} ${eligible === 1 ? "membro elegível" : "membros elegíveis"}`;
+    generation++; token = null; confirm.disabled = true; result.textContent = "";
+  }
+  try {
+    const data = await apiGet(`/admin/weeks/${week.id}/lottery`, {auth:true});
+    if (data.confirmed) {
+      list.innerHTML = `<p>O sorteio desta semana já foi confirmado.</p>`;
+      result.innerHTML = `<strong>Selecionados:</strong> ${data.confirmed.members.filter(m => m.status === "selected").map(m => escapeHtml(m.username)).join(", ") || "—"}`;
+      return;
+    }
+    list.innerHTML = data.members.map(m => `<label class="lottery-member"><input type="checkbox" value="${m.id}" ${m.status === "banned" ? "disabled data-banned" : ""}> <span>${escapeHtml(m.username)}</span> <small>${m.status === "banned" ? "Impedido de participar" : "Indisponível"}</small></label>`).join("");
+    list.addEventListener("change", updateCount);
+    updateCount(); draw.disabled = false;
+    draw.onclick = async () => {
+      draw.disabled = true; confirm.disabled = true; error.textContent = "";
+      const currentGeneration = generation;
+      const controls = [...list.querySelectorAll("input")];
+      controls.forEach(input => { input.disabled = true; });
+      try {
+        const unavailable = [...list.querySelectorAll("input:checked")].map(input => Number(input.value));
+        const data = await apiPost(`/admin/weeks/${week.id}/lottery/draw`, {unavailable}, {auth:true});
+        if (generation !== currentGeneration) return;
+        token = data.token;
+        result.innerHTML = `<strong>Selecionados:</strong> ${data.members.filter(m => m.status === "selected").map(m => escapeHtml(m.username)).join(", ") || "Nenhum membro elegível"}`;
+        draw.textContent = "Repetir sorteio"; confirm.disabled = false;
+      } catch (e) { error.textContent = e.message; }
+      finally { controls.forEach(input => { input.disabled = input.hasAttribute("data-banned"); }); if (generation !== currentGeneration) updateCount(); draw.disabled = false; }
+    };
+    confirm.onclick = async () => {
+      const reviewedToken = token, reviewedGeneration = generation;
+      if (!reviewedToken || !await showConfirm("Confirmar este sorteio? Depois de confirmado não pode ser alterado.")) return;
+      if (token !== reviewedToken || generation !== reviewedGeneration) return;
+      confirm.disabled = true; draw.disabled = true; error.textContent = "";
+      try {
+        await apiPost(`/admin/weeks/${week.id}/lottery/confirm`, {token: reviewedToken}, {auth:true});
+        toast("Sorteio confirmado.", "success"); close(); await load();
+      } catch (e) { error.textContent = e.message; draw.disabled = false; confirm.disabled = false; }
+    };
+  } catch (e) { list.textContent = "Não foi possível carregar o sorteio."; error.textContent = e.message; }
+}
+document.addEventListener("DOMContentLoaded", () => {
+  $("openLottery")?.addEventListener("click", openLotteryDialog);
 });

@@ -31,7 +31,9 @@
     const metadata = [data.year, data.runtime ? `${data.runtime} min` : null, ...(data.genres || [])].filter(Boolean);
     const backdrop = url(data.backdrop_url);
     const poster = url(data.poster_url);
-    const lb = url(data.letterboxd_url) || `https://letterboxd.com/search/${encodeURIComponent(`${data.title || ""} ${data.year || ""}`.trim())}/`;
+    const candidate = url(data.letterboxd_url);
+    const direct = /^https:\/\/(?:www\.)?letterboxd\.com\/film\/[a-z0-9-]+\/?$/i.test(candidate);
+    const lb = direct ? candidate : `https://letterboxd.com/search/${encodeURIComponent(`${data.title || ""} ${data.year || ""}`.trim())}/`;
     const original = data.original_title && data.original_title !== data.title ? data.original_title : "";
     const tmdb = url(data.tmdb_url);
     dialog.querySelector("#movieDetailsBody").innerHTML = `
@@ -53,7 +55,7 @@
             ${data.overview_language === "en" ? '<p class="muted small">Sinopse disponível em inglês.</p>' : ""}
             ${(data.cast || []).length ? `<h3>Com</h3><ul class="movie-sheet__cast">${data.cast.map(person => `<li><strong>${escape(person.name)}</strong>${person.character ? `<span>${escape(person.character)}</span>` : ""}</li>`).join("")}</ul>` : ""}
             <div class="movie-sheet__actions">
-              <a class="btn primary" href="${escape(lb)}" target="_blank" rel="noopener noreferrer">Ver no Letterboxd ↗</a>
+              <a class="btn primary" href="${escape(lb)}" target="_blank" rel="noopener noreferrer">${direct ? "Ver no Letterboxd" : "Pesquisar no Letterboxd"} ↗</a>
               <button class="btn movie-sheet__trailer-button" type="button">Ver trailer</button>
               ${tmdb ? `<a class="movie-sheet__source" href="${escape(tmdb)}" target="_blank" rel="noopener noreferrer">Ficha no TMDB ↗</a>` : ""}
             </div>

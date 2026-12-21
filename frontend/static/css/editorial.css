@@ -121,7 +121,10 @@ h2 { font-size:clamp(30px,3.6vw,52px); font-weight:900; font-style:italic; line-
 .poster-btn { border-radius:0; min-height:44px; padding:10px 12px; font-size:11px; box-shadow:none; }
 .poster-btn--know,.poster-btn--know:hover { background:#FAFAF7; color:#171717; box-shadow:none; }
 .poster-btn--play,.poster-btn--play:hover { background:var(--accent); color:#171717; box-shadow:none; }
-.film-card:focus-within .poster-overlay { opacity:1; }
+/* Hidden controls cannot receive pointer or keyboard input. */
+.poster-overlay { opacity:0; visibility:hidden; pointer-events:none; }
+.poster.is-revealed .poster-overlay,.poster:focus-within .poster-overlay { opacity:1; visibility:visible; pointer-events:auto; }
+@media (hover:hover) { .film-card:hover .poster-overlay { opacity:1; visibility:visible; pointer-events:auto; } }
 .reaction-bar { border:0; padding-top:0; margin-top:8px; min-height:32px; gap:5px; }
 .reaction-add-btn { border-radius:50%; }
 .reaction-picker { border-radius:0; box-shadow:3px 3px 0 var(--ink); }
@@ -222,7 +225,7 @@ body > .footer { max-width:1408px; width:calc(100% - 72px); margin-inline:auto; 
  .film-title { font-size:13px; }
  .film-meta { font-size:10px; }
  .film-top { min-height:78px; }
- .poster-overlay { opacity:1; inset:auto 6px 6px; background:none; display:flex; flex-direction:row; justify-content:space-between; gap:4px; padding:0; }
+ .poster-overlay { inset:auto 6px 6px; background:none; display:flex; flex-direction:row; justify-content:space-between; gap:4px; padding:0; }
  .poster-btn { font-size:0; min-width:44px; width:44px; max-width:44px; min-height:44px; padding:12px; }
  .poster-btn svg { width:18px; height:18px; flex-shrink:0; }
  .reaction-add-btn { width:44px; height:44px; }
@@ -400,3 +403,24 @@ body.theme-netflix .is-winner #heroSub { display:block; font-size:13px; }
 .first-vote-gate__photo { width:clamp(120px,22vw,240px); height:auto; flex-shrink:0; border:2px solid #171717; }
 .first-vote-gate h2 { color:#171717; margin:8px 0 12px; font-size:clamp(25px,4vw,44px); line-height:1.05; }
 @media(max-width:600px) { .first-vote-gate { flex-direction:column; align-items:flex-start; gap:16px; } }
+
+[data-theme="dark"] .lb-popup__panel { background:var(--card); color:var(--ink); }
+[data-theme="dark"] .input:focus { background:var(--card); color:var(--ink); }
+
+.lottery-dialog { width:min(620px,calc(100% - 32px)); }
+.lottery-members { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:8px; max-height:35dvh; overflow:auto; margin:18px 0; }
+.lottery-member { display:flex; align-items:center; gap:8px; min-height:44px; padding:8px; border:1px solid var(--ink-10); }
+.lottery-member small { margin-left:auto; color:var(--ink-60); font-size:11px; }
+.lottery-member input { width:20px; height:20px; accent-color:var(--hot); }
+.lottery-result,.lottery-error { margin:12px 0; }
+.lottery-results { margin:24px 0; padding:22px; border:1px solid var(--ink-30); background:var(--card); color:var(--ink); }
+.lottery-results h2 { font-size:clamp(24px,3vw,34px); }
+.lottery-results p { margin:8px 0; line-height:1.5; }
+
+[data-theme="dark"] .chat-msg--me .chat-msg__text { background:var(--accent); color:#171717; }
+[data-theme="dark"] .chat-header-btn__badge { background:var(--accent); color:#171717; }
+[data-theme="dark"] .badge--warn { color:var(--gold); background:var(--gold-dim); }
+
+[data-theme="dark"] .btn:disabled { opacity:1; background:var(--parchment); color:var(--ink-60); border-color:var(--ink-30); }
+
+[data-theme="dark"] .selection-edition.cinema-cover h1 { color:var(--ink); }

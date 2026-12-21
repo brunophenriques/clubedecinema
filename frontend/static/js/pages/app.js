@@ -635,11 +635,6 @@ async function buildWatcherStrip(tmdbId) {
 
 /* ── Poster HTML ── */
 function posterHTML(f) {
-  const lbQuery = f.tmdb_id
-    ? `tmdb:${f.tmdb_id}`
-    : encodeURIComponent(`${f.title}${f.year ? ` ${f.year}` : ""}`);
-  const letterboxdUrl = `https://letterboxd.com/search/${lbQuery}/`;
-
   const posterContent = f.poster_url
     ? `<img src="${escapeHtml(f.poster_url)}" alt="${escapeHtml(f.title)}" loading="lazy"/>`
     : `<span>${escapeHtml((f.title || "").split(" ").slice(0,2).map(s => s[0]?.toUpperCase()).join("") || "🎬")}</span>`;
@@ -647,7 +642,7 @@ function posterHTML(f) {
   const posterClass = f.poster_url ? "poster" : "poster placeholder";
 
   return `
-    <div class="${posterClass}" data-letterboxd="${escapeHtml(letterboxdUrl)}" data-title="${escapeHtml(f.title)}">
+    <div class="${posterClass}" tabindex="0" aria-label="Mostrar ações de ${escapeHtml(f.title)}" data-title="${escapeHtml(f.title)}">
       ${posterContent}
       <div class="poster-overlay">
         <button type="button" class="poster-btn poster-btn--know" data-film-details data-film-id="${escapeHtml(f.id)}" data-tmdb-id="${escapeHtml(f.tmdb_id || '')}" data-title="${escapeHtml(f.title)}" data-year="${escapeHtml(f.year || '')}" data-poster="${escapeHtml(f.poster_url || '')}" data-director="${escapeHtml(f.director || '')}">
@@ -807,7 +802,8 @@ function filmCard(week, f, alreadyVoted) {
       const updated = await apiPost(`/weeks/${week.id}/vote`, { film_id: f.id }, { auth: true });
       localStorage.setItem(votedKey(week.id), String(f.id));
       toast("Voto registado ✓", "success");
-      render(updated);
+      if (!Object.hasOwn(updated, "lottery") && _displayedWeek?.id === updated.id) updated.lottery = _displayedWeek.lottery;
+    render(updated);
     } catch (e) {
       btn.disabled = false;
       btn.textContent = "Votar";
@@ -985,17 +981,39 @@ function renderFirstVoteGate(week) {
   firstVotePoll = setTimeout(checkFirstVote, 60000);
 }
 
+function renderLottery(week) {
+  const box = el("lotteryResults");
+  if (!box) return;
+  const lottery = week.lottery;
+  box.hidden = !lottery;
+  if (!lottery) { box.innerHTML = ""; return; }
+  const names = status => lottery.members.filter(m => status.includes(m.status)).map(m => escapeHtml(m.username)).join(", ") || "—";
+  const me = lottery.members.find(m => Number(m.id) === Number(_currentUser?.id));
+  let message = "";
+  if (_currentUser?.ban?.is_banned) message = "A tua participação está temporariamente restringida.";
+  else if (me?.status === "selected") message = "Foste selecionado para submeter um filme esta semana.";
+  else if (me) message = "Não foste selecionado nesta semana, mas podes participar na votação.";
+  else if (_currentUser) message = "Não tens lugar neste sorteio, mas podes participar na votação.";
+  else message = "Entra para ver se podes submeter. Os membros elegíveis podem votar.";
+  box.innerHTML = `<h2>Sorteio de submissões</h2><p>${escapeHtml(message)}</p>
+    <p><strong>Selecionados:</strong> ${names(["selected"])}</p>
+    <p><strong>Não selecionados:</strong> ${names(["missed"])}</p>
+    <p><strong>Impedidos:</strong> ${names(["banned"])}</p>
+    <p><strong>Indisponíveis:</strong> ${names(["unavailable"])}</p>`;
+}
+
 function render(week) {
   if (_chatWeekId !== null && _chatWeekId !== week.id) { closeChat(); _chatGeneration++; }
   _chatWeekId = week.id;
   renderFirstVoteGate(week);
+  renderLottery(week);
   const previewTitle = new URLSearchParams(window.location.search).get("previewTitle");
   const displayTitle = previewTitle || week.title;
   el("weekTitle").textContent = displayTitle;
   el("heroTitle").textContent = displayTitle;
   const openSubmission = el("openSubmission");
   if (openSubmission) {
-    openSubmission.disabled = !week.submissions_open;
+    openSubmission.disabled = !week.submissions_open || (!!week.lottery && !!_currentUser && (Boolean(_currentUser.ban?.is_banned) || !week.lottery.members.some(m => Number(m.id) === Number(_currentUser.id) && m.status === "selected")));
     openSubmission.textContent = week.submissions_open ? "+ Submeter filme" : "Submissões encerradas";
   }
   const filmsHeading = el("films")?.closest("section")?.querySelector("h2");
@@ -1249,6 +1267,7 @@ async function submitFilmCurrentWeek() {
     el("subTitle").value = "";
     el("subYear").value = "";
     el("subDirector").value = "";
+    if (!Object.hasOwn(updated, "lottery") && _displayedWeek?.id === updated.id) updated.lottery = _displayedWeek.lottery;
     render(updated);
   } catch (e) {
     toast(prettySubmitError(e), "error", 4500);
@@ -1745,4 +1764,20 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Letterboxd settings button + avatar both open popup
   el("btnLetterboxd")?.addEventListener("click", () => showLetterboxdPopup());
   el("authAvatarPill")?.addEventListener("click", () => { if (getToken()) showLetterboxdPopup(); });
+});
+
+// Reveal poster controls before touch activation; keyboard focus also exposes them.
+document.addEventListener("pointerdown", event => {
+  if (event.pointerType === "mouse") return;
+  const poster = event.target.closest(".film-card .poster");
+  document.querySelectorAll(".poster.is-revealed").forEach(other => {
+    if (other !== poster) other.classList.remove("is-revealed");
+  });
+  if (poster && !poster.classList.contains("is-revealed")) {
+    poster.classList.add("is-revealed");
+    event.preventDefault();
+  }
+}, true);
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape") document.querySelectorAll(".poster.is-revealed").forEach(p => p.classList.remove("is-revealed"));
 });

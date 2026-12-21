@@ -12,6 +12,10 @@ class MovieDetailsTests(unittest.TestCase):
     def setUp(self):
         movie_details._cache.clear()
         movie_details._images_cache.clear()
+        movie_details._letterboxd_cache.clear()
+        resolver = patch("app.movie_details.resolve_letterboxd_film", return_value=None)
+        resolver.start()
+        self.addCleanup(resolver.stop)
         env = patch.dict(os.environ, {"TMDB_API_KEY": "test-only-key"})
         env.start()
         self.addCleanup(env.stop)
@@ -163,3 +167,20 @@ class MovieDetailsTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as caught:
             movie_details.get_details(999999)
         self.assertEqual(caught.exception.status_code, 404)
+
+
+class LetterboxdResolverTests(unittest.TestCase):
+    def setUp(self):
+        movie_details._letterboxd_cache.clear()
+    @patch("app.movie_details.requests.head")
+    def test_valid_redirect_and_cache(self, head):
+        head.return_value = Mock(status_code=302, headers={"Location": "/film/fight-club/"})
+        self.assertEqual(movie_details.resolve_letterboxd_film(550), "https://letterboxd.com/film/fight-club/")
+        self.assertEqual(movie_details.resolve_letterboxd_film(550), "https://letterboxd.com/film/fight-club/")
+        self.assertEqual(head.call_count, 1)
+    @patch("app.movie_details.requests.head")
+    def test_invalid_and_failed_resolution(self, head):
+        head.return_value = Mock(status_code=302, headers={"Location": "https://evil.example/film/fight-club/"})
+        self.assertIsNone(movie_details.resolve_letterboxd_film(550))
+        head.side_effect = requests.Timeout()
+        self.assertIsNone(movie_details.resolve_letterboxd_film(551))

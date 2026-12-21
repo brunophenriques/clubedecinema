@@ -2,13 +2,14 @@
 import os
 import time
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 from fastapi import HTTPException
 import requests
 
 _cache = {}
 _images_cache = {}
+_letterboxd_cache = {}
 _TTL = 60 * 60 * 6
 _MAX_CACHE = 256
 
@@ -71,6 +72,30 @@ def get_backdrops(tmdb_id):
 def letterboxd_url(tmdb_id=None, title="", year=None):
     query = f"tmdb:{tmdb_id}" if tmdb_id else f"{title} {year or ''}".strip()
     return f"https://letterboxd.com/search/{quote(query, safe=':')}/"
+
+
+def resolve_letterboxd_film(tmdb_id):
+    """Resolve Letterboxd's documented TMDB redirect to a validated canonical film URL."""
+    now = time.time()
+    cached = _letterboxd_cache.get(tmdb_id)
+    if cached and cached[0] > now:
+        return cached[1]
+    canonical = None
+    try:
+        response = requests.head(f"https://letterboxd.com/tmdb/{int(tmdb_id)}",
+                                 allow_redirects=False, timeout=3)
+        if response.status_code in (301, 302, 303, 307, 308):
+            location = urljoin("https://letterboxd.com/", response.headers.get("Location", ""))
+            parsed = urlsplit(location)
+            if (parsed.scheme == "https" and parsed.netloc.lower() in {"letterboxd.com", "www.letterboxd.com"}
+                    and re.fullmatch(r"/film/[a-zA-Z0-9-]+/?", parsed.path)):
+                canonical = f"https://letterboxd.com{parsed.path.rstrip('/')}/"
+    except (requests.RequestException, ValueError, TypeError):
+        pass
+    if len(_letterboxd_cache) >= _MAX_CACHE:
+        _letterboxd_cache.pop(next(iter(_letterboxd_cache)))
+    _letterboxd_cache[tmdb_id] = (now + (_TTL if canonical else 300), canonical)
+    return canonical
 
 
 def get_details(tmdb_id):
@@ -138,7 +163,7 @@ def get_details(tmdb_id):
             "backdrop_selection": "automatic",
             "rating": data.get("vote_average") if data.get("vote_count", 0) else None,
             "rating_count": data.get("vote_count") or 0,
-            "letterboxd_url": letterboxd_url(tmdb_id),
+            "letterboxd_url": resolve_letterboxd_film(tmdb_id) or letterboxd_url(tmdb_id),
             "tmdb_url": f"https://www.themoviedb.org/movie/{tmdb_id}",
             "source": "tmdb",
         }

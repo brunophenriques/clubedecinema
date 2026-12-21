@@ -6,6 +6,7 @@ from sqlalchemy import (
     ForeignKey,
     UniqueConstraint,
     Float,
+    JSON,
 )
 from sqlalchemy.orm import relationship
 from .db import Base
@@ -230,3 +231,41 @@ class BanRequirement(Base):
     poster_url = Column(String, nullable=True)
 
     user = relationship("User", back_populates="ban_requirements")
+
+
+class Lottery(Base):
+    __tablename__ = "submission_lotteries"
+    id = Column(Integer, primary_key=True)
+    week_id = Column(Integer, ForeignKey("weeks.id", ondelete="CASCADE"), unique=True, nullable=False)
+    confirmed_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    confirmed_at = Column(Integer, nullable=False)
+
+
+class LotteryEntry(Base):
+    __tablename__ = "submission_lottery_entries"
+    id = Column(Integer, primary_key=True)
+    lottery_id = Column(Integer, ForeignKey("submission_lotteries.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    username = Column(String, nullable=False)
+    status = Column(String, nullable=False)  # selected, missed, banned, unavailable
+    missed_before = Column(Integer, nullable=False)
+    streak_before = Column(Integer, nullable=False)
+    missed_after = Column(Integer, nullable=False)
+    streak_after = Column(Integer, nullable=False)
+    __table_args__ = (UniqueConstraint("lottery_id", "user_id", name="uq_lottery_entry_user"),)
+
+
+class LotteryRotation(Base):
+    __tablename__ = "submission_lottery_rotation"
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    missed = Column(Integer, nullable=False, default=0)
+    streak = Column(Integer, nullable=False, default=0)
+
+
+class LotteryDraft(Base):
+    __tablename__ = "submission_lottery_drafts"
+    token = Column(String, primary_key=True)
+    week_id = Column(Integer, ForeignKey("weeks.id", ondelete="CASCADE"), nullable=False, index=True)
+    admin_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(Integer, nullable=False)
+    snapshot = Column(JSON, nullable=False)

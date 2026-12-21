@@ -12,30 +12,36 @@ from fastapi.testclient import TestClient
 
 
 class FrontendTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        if "app.db" in sys.modules:
-            raise RuntimeError("Run frontend tests in a fresh process to isolate the database.")
-        cls.temp = tempfile.TemporaryDirectory(prefix="cinema-frontend-tests-")
-        cls.previous_database_url = os.environ.get("DATABASE_URL")
-        os.environ["DATABASE_URL"] = "sqlite:///" + (Path(cls.temp.name) / "test.db").as_posix()
-        # Run this suite in its own process: configure the database before importing the app.
-        from app import db, frontend, models
-        from app.main import app
+    def setUp(self):
+        from tests.isolated_database import IsolatedDatabase
+        isolated = self.isolated = IsolatedDatabase()
+        self.addCleanup(isolated.close)
+        self.db, self.frontend, self.models = isolated.db, isolated.frontend, isolated.models
+        self.client = isolated.client
 
-        cls.db, cls.frontend, cls.models = db, frontend, models
-        db.Base.metadata.create_all(db.engine)
-        cls.client = TestClient(app)
+    def test_database_write_guard_rejects_changed_configuration(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"DATABASE_URL": "sqlite:///unsafe.db"}):
+            with self.assertRaises(RuntimeError):
+                self.isolated.assert_safe()
+            with self.assertRaises(RuntimeError):
+                with self.db.engine.begin() as conn:
+                    conn.exec_driver_sql("DELETE FROM users")
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.client.close()
-        cls.db.engine.dispose()
-        cls.temp.cleanup()
-        if cls.previous_database_url is None:
-            os.environ.pop("DATABASE_URL", None)
-        else:
-            os.environ["DATABASE_URL"] = cls.previous_database_url
+    def test_cached_letterboxd_film_url_checks_host_and_path(self):
+        from app.main import cached_letterboxd_film_url
+        from unittest.mock import MagicMock
+        db = MagicMock()
+        query = db.query.return_value.filter.return_value.limit.return_value
+        query.all.return_value = [("https://evil.example/film/fight-club/",),
+                                  ("https://letterboxd.com/search/fight-club/",),
+                                  ("https://letterboxd.com/film/fight-club/?tracking=1",)]
+        self.assertEqual(cached_letterboxd_film_url(db, 550), "https://letterboxd.com/film/fight-club/")
+        query.all.return_value = [("https://letterboxd.com/search/fight-club/",)]
+        self.assertIsNone(cached_letterboxd_film_url(db, 550))
+        db.reset_mock()
+        self.assertIsNone(cached_letterboxd_film_url(db, None))
+        db.query.assert_not_called()
 
     def test_public_pages_and_content_types(self):
         for route in ["/", "/preview", "/portugal", "/admin", "/archive",
