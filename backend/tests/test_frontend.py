@@ -65,12 +65,12 @@ class FrontendTests(unittest.TestCase):
         from app.main import hash_password
         def cleanup():
             with self.db.SessionLocal() as session:
-                session.query(self.models.User).filter(self.models.User.username.in_(["reset-admin", "reset-member"])).delete(synchronize_session=False)
+                session.query(self.models.User).filter(self.models.User.username.in_(["reset-admin", "Reset-Member"])).delete(synchronize_session=False)
                 session.commit()
         self.addCleanup(cleanup)
         with self.db.SessionLocal() as session:
             admin = self.models.User(username="reset-admin", password_hash=hash_password("admin-pass"), is_admin=True)
-            member = self.models.User(username="reset-member", password_hash=hash_password("original-pass"))
+            member = self.models.User(username="Reset-Member", password_hash=hash_password("original-pass"))
             session.add_all([admin, member])
             session.commit()
             member_id = member.id
@@ -92,7 +92,8 @@ class FrontendTests(unittest.TestCase):
         self.assertEqual(self.client.post(endpoint, json=payload, headers=headers(admin_token)).status_code, 200)
         self.assertEqual(self.client.get("/auth/me", headers=headers(old_token)).status_code, 401)
         self.assertEqual(self.client.post("/auth/login", json={"username": "reset-member", "password": "original-pass"}).status_code, 401)
-        temporary = login("reset-member", "temporary-pass")
+        temporary = login("RESET-MEMBER", "temporary-pass")
+        self.assertEqual(temporary["user"], {"id": member_id, "username": "Reset-Member"})
         self.assertTrue(temporary["password_change_required"])
         temporary_headers = headers(temporary["token"])
         self.assertEqual(self.client.get("/auth/me", headers=temporary_headers).status_code, 403)

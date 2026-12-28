@@ -587,13 +587,14 @@ def login(body: dict = Body(...), db: Session = Depends(get_db)):
     if not username or not password:
         raise HTTPException(status_code=400, detail="username and password required")
 
-    u = (db.query(models.User)
-         .options(load_only(models.User.id, models.User.username, models.User.password_hash,
-                            models.User.must_change_password))
-         .filter(models.User.username == username).first())
-    if not u or not verify_password(password, u.password_hash):
+    matches = (db.query(models.User)
+               .options(load_only(models.User.id, models.User.username, models.User.password_hash,
+                                  models.User.must_change_password))
+               .filter(func.lower(models.User.username) == username).limit(2).all())
+    if len(matches) != 1 or not verify_password(password, matches[0].password_hash):
         raise HTTPException(status_code=401, detail="invalid credentials")
 
+    u = matches[0]
     # Snapshot before the session commit expires ORM objects, avoiding a full
     # user refresh (including legacy embedded avatars) just to build this reply.
     identity = {"id": u.id, "username": u.username}
