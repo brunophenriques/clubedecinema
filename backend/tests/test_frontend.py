@@ -73,6 +73,39 @@ class FrontendTests(unittest.TestCase):
             session.commit()
         self.assertEqual(self.client.get("/api/private-preview", headers=admin_headers).status_code, 404)
 
+    def test_public_egress_optimizations(self):
+        page = self.client.get("/", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.headers.get("content-encoding"), "gzip")
+        self.assertNotIn("itPizza", page.text)
+        self.assertNotIn("pizza.png", page.text)
+        for name in ("Coliseum", "Pisatower", "Lambreta", "Pinocchio", "Farioli"):
+            tag = re.search(r'<img id="it' + name + r'"[^>]*>', page.text)
+            self.assertIsNotNone(tag)
+            self.assertIn("data-theme-src=", tag.group())
+            self.assertNotRegex(tag.group(), r'\ssrc=')
+        private = self.client.get("/privado", headers={"Accept-Encoding": "gzip"})
+        self.assertNotIn("content-encoding", private.headers)
+        self.assertIn("no-store", private.headers["cache-control"])
+        sw = self.client.get("/sw.js").text
+        self.assertNotIn("/static/images/halloween/phantom.jpg", sw)
+        self.assertNotIn("/static/images/halloween/nosferatu.jpg", sw)
+        self.assertIn('url.pathname === "/privado"', sw)
+        for path in ("67.webp", "diogo-week-53.webp", "italy.webp"):
+            response = self.client.get("/static/images/" + path)
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("max-age=86400", response.headers["cache-control"])
+            self.assertEqual(response.headers["content-type"], "image/webp")
+            self.assertNotIn("content-encoding", response.headers)
+            unchanged = self.client.get("/static/images/" + path, headers={"If-None-Match": response.headers["etag"]})
+            self.assertEqual(unchanged.status_code, 304)
+            self.assertIn("max-age=86400", unchanged.headers["cache-control"])
+        self.assertEqual(self.client.get("/static/images/pizza.png").status_code, 404)
+        for old, new in (("67.png", "67.webp"), ("diogo-week-53.png", "diogo-week-53.webp"), ("italy.gif", "italy.webp")):
+            redirect = self.client.get("/static/images/" + old, follow_redirects=False)
+            self.assertEqual(redirect.status_code, 307)
+            self.assertEqual(redirect.headers["location"], "/static/images/" + new)
+
     def test_database_write_guard_rejects_changed_configuration(self):
         from unittest.mock import patch
         with patch.dict(os.environ, {"DATABASE_URL": "sqlite:///unsafe.db"}):
