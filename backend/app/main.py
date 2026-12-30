@@ -735,17 +735,14 @@ def private_preview_shell():
 def private_preview_content(db: Session = Depends(get_db),
                             authorization: str | None = Header(None)):
     # The browser stores a bearer token in localStorage. Only the neutral shell
-    # is served to a regular navigation; the design and data require this check.
-    allowed_id = private_preview.allowed_user_id()
-    if allowed_id is None:
-        raise private_preview.unavailable()
+    # is served to a regular navigation; the design and data require admin auth.
     try:
-        user = get_current_user(db, authorization)
+        user = require_admin_user(db, authorization)
     except HTTPException as error:
         if error.status_code in (401, 403):
             raise private_preview.unavailable() from error
         raise
-    if user.id != allowed_id or user.is_banned:
+    if user.is_banned:
         raise private_preview.unavailable()
     try:
         live_week = current_week(db)

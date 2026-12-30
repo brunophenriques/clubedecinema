@@ -1,6 +1,5 @@
 """Server-only Technicolor preview. No vote/submission mutation routes."""
 import json
-import os
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -16,23 +15,11 @@ PRIVATE_HEADERS = {
 }
 
 
-def allowed_user_id() -> int | None:
-    """Fail closed until the deployment owner intentionally configures one account."""
-    raw = os.getenv("PRIVATE_PREVIEW_USER_ID", "").strip()
-    try:
-        user_id = int(raw)
-    except ValueError:
-        return None
-    return user_id if user_id > 0 else None
-
-
 def unavailable() -> HTTPException:
     return HTTPException(404, "Not found", headers=PRIVATE_HEADERS)
 
 
 def shell_response() -> HTMLResponse:
-    if allowed_user_id() is None:
-        raise unavailable()
     return HTMLResponse(
         (PREVIEW_DIR / "shell.html").read_text(encoding="utf-8"),
         headers=PRIVATE_HEADERS,
