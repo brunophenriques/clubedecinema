@@ -229,3 +229,10 @@ A experiência está isolada da homepage, não adiciona links públicos nem alte
 3. Testar a semana real, ou simular votação e vencedor. Todos os votos da experiência são locais à página; não há submissões nem alterações persistidas.
 
 O código da experiência continua visível a quem tenha acesso ao repositório, que é público; o controlo de acesso protege a experiência servida pela aplicação, não o código-fonte. Testar também com outra conta e sem sessão após o deploy.
+
+## Otimização de outbound bandwidth (Render)
+
+- A decoração italiana é carregada apenas quando o tema entra em utilização. A pizza pesada foi retirada.
+- Imagens estáticas e fontes públicas têm cache HTTP de um dia; os assets temáticos não são pré-carregados pela PWA.
+- Respostas GET públicas de texto/JSON são comprimidas com gzip quando suportado pelo cliente. Respostas de autenticação, administração e pré-visualização privada não são comprimidas por esta regra; APIs dinâmicas não são guardadas na cache da PWA.
+- Acompanhar `HTTP Responses` e `Service-Initiated` em Billing/Usage e os gráficos de pedidos em Metrics. O peso dos ficheiros não representa, por si só, a redução efetiva do tráfego faturado.

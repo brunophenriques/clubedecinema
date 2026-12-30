@@ -1353,7 +1353,7 @@ function applyTheme(theme) {
   if (!_themeOriginalCopy) _themeOriginalCopy = { brandSub: brandSub?.textContent, kicker: kicker?.textContent };
   document.body.classList.remove("theme-italian", "theme-netflix", "theme-halloween");
   document.querySelectorAll(".it-flag-left, .it-flag-right, .netflix-brand-mark, [data-halloween-decoration]").forEach(node => node.remove());
-  ["itStripeTop","itColiseum","itPisatower","itLambreta","itPizza","itPinocchio","itFarioli","itWhyBtn","itPopupBd"].forEach(id => { const node = el(id); if (node) node.style.display = "none"; });
+  ["itStripeTop","itColiseum","itPisatower","itLambreta","itPinocchio","itFarioli","itWhyBtn","itPopupBd"].forEach(id => { const node = el(id); if (node) node.style.display = "none"; });
   if (brandSub && _activeTheme === "italian") brandSub.textContent = _displayedWeek?.title || _themeOriginalCopy.brandSub;
   if (kicker) kicker.textContent = _themeOriginalCopy.kicker;
   _activeTheme = theme;
@@ -1369,8 +1369,14 @@ function applyTheme(theme) {
       document.body.appendChild(r);
     }
 
-    const toShow = ["itStripeTop","itColiseum","itPisatower","itLambreta","itPizza","itPinocchio","itFarioli","itWhyBtn"];
-    toShow.forEach(id => { const e = el(id); if (e) e.style.display = ""; });
+    const toShow = ["itStripeTop","itColiseum","itPisatower","itLambreta","itPinocchio","itFarioli","itWhyBtn"];
+    toShow.forEach(id => {
+      const node = el(id);
+      if (!node) return;
+      node.style.display = "";
+      // Decorative files must not be downloaded by the neutral homepage.
+      if (node.dataset.themeSrc && !node.hasAttribute("src")) node.src = node.dataset.themeSrc;
+    });
 
     const brandSub = document.querySelector(".brand-sub");
     if (brandSub) brandSub.textContent = "Settimana Italiana";

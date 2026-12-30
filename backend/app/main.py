@@ -21,7 +21,7 @@ import hmac
 import base64
 
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
+from .transport import CacheableStaticFiles, ResponseCompressionMiddleware
 
 from .db import SessionLocal
 from . import models
@@ -156,7 +156,8 @@ async def rate_limit_and_log(request: Request, call_next):
     return response
 
 # Frontend routing and assets are kept separate from the JSON API.
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/static", CacheableStaticFiles(directory=str(STATIC_DIR)), name="static")
+app.add_middleware(ResponseCompressionMiddleware)
 app.include_router(frontend_router)
 
 
@@ -445,7 +446,7 @@ def first_vote_gate(db: Session, week: models.Week):
     return {
         "user_id": 2,
         "username": user.username if user else "Diogoat",
-        "avatar_url": "/static/images/diogo-week-53.png" if (Path(__file__).resolve().parents[2] / "frontend/static/images/diogo-week-53.png").is_file() else None,
+        "avatar_url": "/static/images/diogo-week-53.webp" if (Path(__file__).resolve().parents[2] / "frontend/static/images/diogo-week-53.webp").is_file() else None,
     }
 
 

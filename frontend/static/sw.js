@@ -1,4 +1,4 @@
-const CACHE = "clubedecinema-v47";
+const CACHE = "clubedecinema-v48";
 const STATIC = [
   "/",
   "/watch",
@@ -6,10 +6,6 @@ const STATIC = [
   "/static/css/editorial.css",
   "/static/css/chrome-edition.css",
   "/static/css/themes/halloween.css",
-  "/static/images/halloween/nosferatu.jpg",
-  "/static/images/halloween/phantom.jpg",
-  "/static/images/halloween/six-caps-400.ttf",
-  "/static/images/halloween/barlow-condensed-900.ttf",
   "/static/js/shared/editorial.js",
   "/static/js/shared/api.js",
   "/static/js/shared/movie-details.js",
@@ -35,8 +31,6 @@ const STATIC = [
   "/static/icons/favicon-32x32.png",
   "/static/icons/android-chrome-192x192.png",
   "/static/icons/android-chrome-512x512.png",
-  "/static/images/netflix-n.png",
-  "/static/images/netflix-wordmark.png",
   "/static/icons/apple-touch-icon.png",
 ];
 
@@ -56,9 +50,10 @@ self.addEventListener("activate", e => {
 
 self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
+  if (e.request.method !== "GET" || url.origin !== self.location.origin) return;
 
   // API calls — always network, never cache
-  if (url.pathname.startsWith("/preview") ||
+  if (url.pathname === "/privado" || url.pathname.startsWith("/preview") ||
       url.pathname.startsWith("/api/") ||
       url.pathname.startsWith("/movies/") ||
       url.pathname.startsWith("/weeks") ||
@@ -88,8 +83,10 @@ self.addEventListener("fetch", e => {
     e.respondWith(
       fetch(e.request, { cache: "no-cache" })
         .then(res => {
-          const clone = res.clone();
-          caches.open(CACHE).then(c => c.put(e.request, clone));
+          if (res.ok && !/no-store/i.test(res.headers.get("Cache-Control") || "")) {
+            const clone = res.clone();
+            caches.open(CACHE).then(c => c.put(e.request, clone));
+          }
           return res;
         })
         .catch(() => caches.match(e.request))

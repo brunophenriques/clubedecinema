@@ -75,7 +75,7 @@ body.theme-italian .hero::before {
   content: '';
   position: absolute;
   inset: 0;
-  background-image: url('/static/images/italy.gif');
+  background-image: url('/static/images/italy.webp');
   background-size: cover;
   background-position: center;
   opacity: 0.07;
@@ -143,13 +143,6 @@ body.theme-italian .btn.primary {
   opacity: 0.08;
 }
 
-.it-pizza {
-  right: 35%;
-  top: 8px;
-  height: 80px;
-  opacity: 0.08;
-  transform: rotate(-15deg);
-}
 
 .it-lambreta {
   right: 18%;
@@ -174,7 +167,7 @@ body.theme-italian .btn.primary {
 }
 
 @media (max-width: 640px) {
-  .it-pinocchio, .it-pizza, .it-lambreta, .it-farioli { display: none !important; }
+  .it-pinocchio, .it-lambreta, .it-farioli { display: none !important; }
   .it-coliseum  { height: 130px; }
   .it-pisatower { height: 130px; }
 }
