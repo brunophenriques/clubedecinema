@@ -218,3 +218,17 @@ Usar downgrade com cuidado. Fazer backup antes de mexer em schema em producao.
 - `/admin` protegido.
 - Logs sem erros inesperados.
 - Supabase egress monitorizado apos deploy.
+
+
+## Ensaio privado Technicolor (/privado)
+
+A experiência está isolada da homepage, não adiciona links públicos nem altera votos ou submissões.
+Por defeito, a rota está desativada. Para testar após revisão e deploy da branch:
+
+1. Identificar o ID numérico da conta autorizada através da resposta de `GET /auth/me` enquanto autenticado no clube; não partilhar o token.
+2. Definir `PRIVATE_PREVIEW_USER_ID` com esse ID no ambiente do servidor (Render), nunca no frontend nem num commit. Reiniciar/deployar.
+3. Entrar normalmente no clube e abrir `/privado`. O backend verifica a sessão e o ID antes de entregar a experiência; outras contas recebem 404 no endpoint de conteúdo. A navegação inicial apresenta apenas uma página neutra, pois o login atual usa bearer token.
+4. Testar a semana real, ou simular votação e vencedor. Todos os votos da experiência são locais à página; não há submissões nem alterações persistidas.
+5. Para desativar, remover a variável e reiniciar/deployar.
+
+O código da experiência continua visível a quem tenha acesso ao repositório, que é público; o controlo de acesso protege a experiência servida pela aplicação, não o código-fonte. Testar também com outra conta e sem sessão antes de colocar em produção.
