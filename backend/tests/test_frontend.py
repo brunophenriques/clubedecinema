@@ -19,6 +19,60 @@ class FrontendTests(unittest.TestCase):
         self.db, self.frontend, self.models = isolated.db, isolated.frontend, isolated.models
         self.client = isolated.client
 
+    def test_private_technicolor_preview_is_admin_gated(self):
+        from app.main import hash_password
+        with self.db.SessionLocal() as session:
+            admin = self.models.User(username="preview-admin", password_hash=hash_password("preview-pass"), is_admin=True)
+            member = self.models.User(username="preview-member", password_hash=hash_password("preview-pass"))
+            banned = self.models.User(username="preview-banned", password_hash=hash_password("preview-pass"), is_admin=True, is_banned=True)
+            session.add_all([admin, member, banned])
+            session.commit()
+            admin_id = admin.id
+
+        def login(username):
+            response = self.client.post("/auth/login", json={"username": username, "password": "preview-pass"})
+            self.assertEqual(response.status_code, 200)
+            return {"Authorization": "Bearer " + response.json()["token"]}
+
+        admin_headers = login("preview-admin")
+        member_headers = login("preview-member")
+        banned_headers = login("preview-banned")
+
+        shell = self.client.get("/privado")
+        self.assertEqual(shell.status_code, 200)
+        self.assertIn('sandbox="allow-scripts"', shell.text)
+        self.assertNotIn("Simular votação", shell.text)
+        self.assertIn("no-store", shell.headers["cache-control"])
+        with patch("app.main.current_week") as current:
+            for headers in ({}, {"Authorization": "Bearer invalid"}, member_headers, banned_headers):
+                denied = self.client.get("/api/private-preview", headers=headers)
+                self.assertEqual(denied.status_code, 404)
+                self.assertNotIn("Simular votação", denied.text)
+                self.assertIn("no-store", denied.headers["cache-control"])
+            current.assert_not_called()
+
+        week = {"id": 67, "title": "</script><script>alert(1)</script>",
+                "is_open": True, "phase": "voting", "winner_film_id": None, "films": []}
+        with patch("app.main.current_week", return_value=week) as current:
+            allowed = self.client.get("/api/private-preview", headers=admin_headers)
+            self.assertEqual(allowed.status_code, 200)
+            current.assert_called_once()
+        html = allowed.json()["html"]
+        self.assertIn("Simular votação", html)
+        self.assertIn("Simular resultado", html)
+        self.assertNotIn("</script><script>alert(1)</script>", html)
+        self.assertIn("no-store", allowed.headers["cache-control"])
+        self.assertIn("noindex", allowed.headers["x-robots-tag"])
+        self.assertEqual(self.client.post("/api/private-preview", headers=admin_headers).status_code, 405)
+        self.assertEqual(self.client.get("/static/../private/technicolor.html").status_code, 404)
+        self.assertNotIn("Simular votação", self.client.get("/").text)
+
+        # Revoking the role takes effect even for an already issued bearer token.
+        with self.db.SessionLocal() as session:
+            session.get(self.models.User, admin_id).is_admin = False
+            session.commit()
+        self.assertEqual(self.client.get("/api/private-preview", headers=admin_headers).status_code, 404)
+
     def test_database_write_guard_rejects_changed_configuration(self):
         from unittest.mock import patch
         with patch.dict(os.environ, {"DATABASE_URL": "sqlite:///unsafe.db"}):

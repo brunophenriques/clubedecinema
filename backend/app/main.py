@@ -30,6 +30,7 @@ from .week_schedule import phase, parse_deadlines, require_submissions, require_
 from .movie_details import get_details as get_tmdb_details, letterboxd_url
 from .movie_details import get_backdrops, backdrop_url
 from .frontend import STATIC_DIR, router as frontend_router
+from . import private_preview
 
 app = FastAPI(title="Cinema Club API")
 logger = logging.getLogger("cinema_club.egress")
@@ -723,6 +724,33 @@ def current_week(db: Session = Depends(get_db)):
     payload["lottery"] = lottery_public(db, week.id)
     log_db_response("/weeks/current", "current week with films and vote counts", len(payload.get("films", [])), payload)
     return payload
+
+
+@app.get("/privado", include_in_schema=False)
+def private_preview_shell():
+    return private_preview.shell_response()
+
+
+@app.get("/api/private-preview", include_in_schema=False)
+def private_preview_content(db: Session = Depends(get_db),
+                            authorization: str | None = Header(None)):
+    # The browser stores a bearer token in localStorage. Only the neutral shell
+    # is served to a regular navigation; the design and data require admin auth.
+    try:
+        user = require_admin_user(db, authorization)
+    except HTTPException as error:
+        if error.status_code in (401, 403):
+            raise private_preview.unavailable() from error
+        raise
+    if user.is_banned:
+        raise private_preview.unavailable()
+    try:
+        live_week = current_week(db)
+    except HTTPException as error:
+        if error.status_code != 404:
+            raise
+        live_week = None
+    return private_preview.protected_response(live_week)
 
 
 @app.get("/weeks")

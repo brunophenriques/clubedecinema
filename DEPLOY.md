@@ -218,3 +218,14 @@ Usar downgrade com cuidado. Fazer backup antes de mexer em schema em producao.
 - `/admin` protegido.
 - Logs sem erros inesperados.
 - Supabase egress monitorizado apos deploy.
+
+
+## Ensaio privado Technicolor (/privado)
+
+A experiência está isolada da homepage, não adiciona links públicos nem altera votos ou submissões.
+
+1. Após deploy, iniciar sessão normalmente no clube com uma conta de administrador e abrir `/privado`. Não é necessária configuração adicional no Render.
+2. O endpoint `/api/private-preview` valida a sessão e a permissão de administrador no backend a cada pedido. Contas normais, sessões inválidas e administradores com restrições recebem 404, sem o HTML nem os dados da experiência. A navegação inicial contém apenas uma página neutra, pois o login atual usa bearer token.
+3. Testar a semana real, ou simular votação e vencedor. Todos os votos da experiência são locais à página; não há submissões nem alterações persistidas.
+
+O código da experiência continua visível a quem tenha acesso ao repositório, que é público; o controlo de acesso protege a experiência servida pela aplicação, não o código-fonte. Testar também com outra conta e sem sessão após o deploy.
